@@ -23,6 +23,36 @@ fn a_second_host_call_cannot_replace_the_native_pending_promise() {
 }
 
 #[test]
+fn a_throwing_hook_leaves_no_active_sample() {
+    let mut doc = ScriptDocument::from_html_with_virtual_epoch(
+        r#"<script>
+__seek = time => { if (time === 0.25) throw Error('seek stopped'); };
+__settle = time => { if (time === 0.5) throw Error('settle stopped'); };
+</script>"#,
+        DocumentConfig::default(),
+        0,
+    )
+    .unwrap();
+    doc.execute_scripts();
+
+    for (time, message) in [(0.25, "seek stopped"), (0.5, "settle stopped")] {
+        doc.begin_sample_hook();
+        assert_eq!(doc.start_sample(time), Err("the sample hook failed"));
+        assert_eq!(doc.sample_settled(), Err("no active sample"), "{message}");
+        let errors = doc.take_js_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(message), "{errors:?}");
+        assert_eq!(doc.finish_sample_hook(), None);
+    }
+
+    doc.begin_sample_hook();
+    doc.start_sample(0.75).unwrap();
+    assert!(doc.sample_settled().unwrap());
+    assert_eq!(doc.finish_sample_hook(), None);
+    assert!(doc.take_js_errors().is_empty());
+}
+
+#[test]
 fn the_observation_includes_the_settle_hook_and_its_promise_jobs() {
     let mut doc = ScriptDocument::from_html_with_virtual_epoch(
         "<script>__seek=()=>{};__settle=()=>Promise.resolve().then(()=>Math.random());</script>",

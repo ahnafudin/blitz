@@ -21,6 +21,7 @@ impl ScriptRuntime {
                 .call(&JsValue::undefined(), &[value], &mut self.context)
         });
         if let Err(error) = adopted {
+            self.sample_promise = None;
             report_js_error(&self.ctx, &mut self.context, "sample hooks", &error);
             return Err("the sample hook failed");
         }

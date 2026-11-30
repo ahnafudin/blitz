@@ -87,6 +87,8 @@ pub fn paint_scene(
 /// supported SVG Gaussian chain, whose author style sheets have known provenance; SVG text and SVG images that are
 /// not `data:` URLs are refused; resources must be loaded and the document must not hold subdocuments. An error
 /// means nothing that was pushed into `scene` may be shown.
+///
+/// The sink or caller releases retained project-image registrations after the frame is consumed or discarded.
 #[cfg(feature = "ahcut")]
 pub fn try_paint_scene(
     scene: &mut impl PaintScene,
