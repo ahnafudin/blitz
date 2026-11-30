@@ -7,7 +7,7 @@ use blitz_vibey_script::ScriptDocument;
 const INSERT: &str = "SCRIPT_INSERT_REFUSED:declare the script in the initial HTML";
 const LINK: &str = "STYLESHEET_REBUILD_REQUIRED:set link attributes in the HTML, not from script";
 const SHEET: &str =
-    "STYLESHEET_REBUILD_REQUIRED:recreate ScriptDocument to change stylesheet definitions";
+    "STYLESHEET_REBUILD_REQUIRED:set styles on elements; declare style sheets in the initial HTML";
 const STROKE: &str = "STYLE_PROPERTY_REFUSED:use filled text or an outlined SVG path";
 const KEYFRAMES: &str = "CSS_KEYFRAMES_REFUSED:write the animation on the timeline in __seek";
 
@@ -115,7 +115,7 @@ fn an_invalidated_native_font_graph_preserves_its_own_refusal() {
     assert!(!doc.inner().font_stylesheets_valid());
     doc.eval("__blitz_font_snapshot()");
     let entries = doc.take_uncaught_errors();
-    let expected = "STYLESHEET_REBUILD_REQUIRED:invalidated font graph";
+    let expected = "STYLESHEET_REBUILD_REQUIRED:a caught style sheet change stopped font loading; declare style sheets in the initial HTML";
     assert!(!entries.is_empty());
     assert!(
         entries
