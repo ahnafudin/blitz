@@ -1,16 +1,15 @@
 //! With `ahcut`: refuse style sheet changes once the script document's style sheets are frozen.
 use super::{NativeFnPtr, dom_ctx, node_id_of_value};
 use blitz_dom::{BaseDocument, NodeId};
-use boa_engine::{Context, JsNativeError, JsResult, JsValue, NativeFunction};
+use boa_engine::{Context, JsResult, JsValue, NativeFunction};
 
 const REBUILD: &str =
-    "STYLESHEET_REBUILD_REQUIRED: recreate ScriptDocument to change stylesheet definitions";
-fn refusal() -> boa_engine::JsError {
-    JsNativeError::typ().with_message(REBUILD).into()
-}
-fn valid(context: &mut Context) -> JsResult<()> {
+    "STYLESHEET_REBUILD_REQUIRED:set styles on elements; declare style sheets in the initial HTML";
+const LINK_WRITE: &str =
+    "STYLESHEET_REBUILD_REQUIRED:set link attributes in the HTML, not from script";
+pub(super) fn valid(context: &mut Context) -> JsResult<()> {
     if !dom_ctx(context)?.doc.borrow().font_stylesheets_valid() {
-        return Err(refusal());
+        return Err(crate::refusal::type_error(REBUILD, context));
     }
     Ok(())
 }
@@ -32,6 +31,13 @@ pub(super) fn guarded(name: &str, setter: bool, body: NativeFnPtr) -> NativeFunc
 }
 /// A CSSOM native: the ones that change a sheet are refused while the style sheets are frozen.
 pub(super) fn guarded_cssom(name: &str, body: NativeFnPtr) -> NativeFunction {
+    use blitz_dom::StyleInput;
+    let style_input = match name {
+        "__blitz_sheet_insert_rule" => Some(StyleInput::Sheet),
+        "__blitz_sheet_style_set_css_text" => Some(StyleInput::Declarations),
+        "__blitz_sheet_style_set" => Some(StyleInput::Property),
+        _ => None,
+    };
     let mutates = matches!(
         name,
         "__blitz_sheet_set_disabled"
@@ -44,7 +50,22 @@ pub(super) fn guarded_cssom(name: &str, body: NativeFnPtr) -> NativeFunction {
     );
     NativeFunction::from_copy_closure(move |this, args, context| {
         if mutates && dom_ctx(context)?.doc.borrow().font_stylesheets_frozen() {
-            return Err(refusal());
+            if let (Some(input), Some(text)) = (style_input, args.get(2)) {
+                let text = text.to_string(context)?.to_std_string_lossy();
+                let removal = matches!(input, StyleInput::Property)
+                    && args
+                        .get(3)
+                        .and_then(JsValue::as_string)
+                        .is_some_and(|s| s.is_empty());
+                if !removal {
+                    dom_ctx(context)?
+                        .doc
+                        .borrow()
+                        .admit_script_style(input, &text)
+                        .map_err(|message| crate::refusal::type_error(message, context))?;
+                }
+            }
+            return Err(crate::refusal::type_error(REBUILD, context));
         }
         valid(context)?;
         body(this, args, context)
@@ -125,7 +146,7 @@ fn preflight(
             .to_string(context)?;
         let lower = text.to_std_string_lossy().to_ascii_lowercase();
         if lower.contains("<style") || lower.contains("<link") {
-            return Err(refusal());
+            return Err(crate::refusal::type_error(REBUILD, context));
         }
         if owned.len() <= index {
             owned.resize(index + 1, JsValue::undefined());
@@ -138,6 +159,11 @@ fn preflight(
         return Ok(owned);
     }
     let target = node_id_of_value(this);
+    if kind == 1
+        && let Some(id) = target
+    {
+        connected_link_write(&doc, id, context)?;
+    }
     // A move is refused when the subtree that moves holds a style sheet, or when it would land inside one:
     // that is what could change the set, the order or the text of style sheets. A subtree without a style
     // sheet may land anywhere else.
@@ -157,7 +183,48 @@ fn preflight(
         .filter_map(|id| doc.get_node(id).and_then(|node| node.parent))
         .any(|parent| css_ancestor(&doc, parent));
     if touches || lands_in_sheet {
-        return Err(refusal());
+        return Err(crate::refusal::type_error(REBUILD, context));
     }
     Ok(owned)
+}
+
+/// A detached element has no active style sheet. Check after Web IDL conversion, since the
+/// script supplying the value can itself mutate the tree during conversion.
+pub(super) fn reflected_write(
+    doc: &BaseDocument,
+    id: NodeId,
+    context: &mut Context,
+) -> JsResult<()> {
+    connected_link_write(doc, id, context)?;
+    if !doc.font_stylesheets_valid()
+        || (doc.font_stylesheets_frozen()
+            && doc
+                .get_node(id)
+                .is_some_and(|node| node.flags.is_in_document())
+            && css_ancestor(doc, id))
+    {
+        return Err(crate::refusal::type_error(REBUILD, context));
+    }
+    Ok(())
+}
+
+/// Link relations are frozen at load, including links for icons and preloads.
+/// Every new native writer of a connected link's attributes must also pass this check.
+pub(super) fn connected_link_write(
+    doc: &BaseDocument,
+    id: NodeId,
+    context: &mut Context,
+) -> JsResult<()> {
+    if doc.font_stylesheets_frozen()
+        && doc.get_node(id).is_some_and(|node| {
+            node.flags.is_in_document()
+                && node.element_data().is_some_and(|el| {
+                    el.name.ns == blitz_dom::ns!(html)
+                        && el.name.local == blitz_dom::local_name!("link")
+                })
+        })
+    {
+        return Err(crate::refusal::type_error(LINK_WRITE, context));
+    }
+    Ok(())
 }

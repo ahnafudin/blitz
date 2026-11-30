@@ -18,6 +18,10 @@ use crate::timers::TimerQueue;
 pub(crate) struct DomProtos {
     pub node: JsObject,
     pub element: JsObject,
+    #[cfg(feature = "ahcut")]
+    pub html_element: JsObject,
+    #[cfg(feature = "ahcut")]
+    pub html_elements: HashMap<&'static str, JsObject>,
     pub character_data: JsObject,
     pub document: JsObject,
     pub event: JsObject,
@@ -50,9 +54,31 @@ pub(crate) struct Listener {
     pub callback: JsObject,
     pub capture: bool,
     pub once: bool,
+    #[cfg(feature = "ahcut")]
+    pub registration: Rc<()>,
 }
 
 pub(crate) type ListenerMap = HashMap<String, Vec<Listener>>;
+
+/// One uncaught exception or script-loading error, in reporting order.
+#[derive(Debug)]
+pub struct UncaughtScriptError {
+    /// The same decorated diagnostic returned by `ScriptDocument::take_js_errors`.
+    pub message: String,
+    /// The native DOM refusal and its remedy, when the original error object escaped the page.
+    #[cfg(feature = "ahcut")]
+    pub refusal: Option<String>,
+}
+
+impl From<String> for UncaughtScriptError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            #[cfg(feature = "ahcut")]
+            refusal: None,
+        }
+    }
+}
 
 /// State owned by the script runtime but shared (via `Rc`) with the native
 /// functions exposed to JavaScript.
@@ -70,6 +96,11 @@ pub(crate) struct RuntimeState {
     /// by the *same* JS object: scripts rely on object identity (`===`) and on
     /// expando properties persisting across accesses.
     pub node_wrappers: HashMap<NodeId, JsObject>,
+    #[cfg(feature = "ahcut")]
+    pub image_decodes: crate::runtime::images::ImageDecodes,
+    /// Private bootstrap entry that activates or updates an image's content attribute handler.
+    #[cfg(feature = "ahcut")]
+    pub image_handler_attribute: Option<JsObject>,
     /// The document's single JS Selection wrapper.
     pub selection: Option<JsObject>,
     /// Event listeners registered on nodes, keyed by node id then event type.
@@ -82,6 +113,11 @@ pub(crate) struct RuntimeState {
     pub clock: ScriptClock,
     /// Origin of high-resolution animation timestamps, on the same driven clock.
     pub animation_time_origin: Option<web_time::Instant>,
+    /// SplitMix64 state, seeded to zero for each fresh document.
+    #[cfg(feature = "ahcut")]
+    pub random_state: u64,
+    #[cfg(feature = "ahcut")]
+    pub sample_hook: crate::history::HookObservation,
     /// Messages sent from JavaScript to the embedder via the
     /// `__blitz_send_message` native function. Drained with
     /// [`ScriptDocument::take_messages`](crate::ScriptDocument::take_messages).
@@ -91,7 +127,9 @@ pub(crate) struct RuntimeState {
     /// Uncaught JavaScript errors (from script loading/evaluation, event
     /// listeners, timer callbacks and promise jobs). Drained with
     /// [`ScriptDocument::take_js_errors`](crate::ScriptDocument::take_js_errors).
-    pub uncaught_errors: Vec<String>,
+    pub uncaught_errors: Vec<UncaughtScriptError>,
+    #[cfg(feature = "ahcut")]
+    pub rejection_warnings: Option<(String, u32)>,
     /// Set while a window `error` event is being dispatched for an uncaught
     /// exception, so that exceptions thrown by `error` handlers themselves are
     /// only recorded and not re-dispatched
@@ -107,17 +145,28 @@ pub(crate) struct RuntimeState {
 const MAX_STORED_ERRORS: usize = 256;
 
 impl RuntimeState {
+    pub fn elapsed_millis(&self) -> f64 {
+        self.clock
+            .now()
+            .saturating_duration_since(
+                self.animation_time_origin
+                    .expect("runtime clock origin initialised"),
+            )
+            .as_secs_f64()
+            * 1000.0
+    }
+
     /// Record an error for the embedder to collect via
     /// [`ScriptDocument::take_js_errors`](crate::ScriptDocument::take_js_errors).
     /// Errors beyond [`MAX_STORED_ERRORS`] are dropped (with a marker) until the
     /// stored errors are drained.
-    pub fn record_error(&mut self, message: String) {
+    pub fn record_error(&mut self, error: impl Into<UncaughtScriptError>) {
         use std::cmp::Ordering;
         match self.uncaught_errors.len().cmp(&MAX_STORED_ERRORS) {
-            Ordering::Less => self.uncaught_errors.push(message),
+            Ordering::Less => self.uncaught_errors.push(error.into()),
             Ordering::Equal => self
                 .uncaught_errors
-                .push("(further errors suppressed)".to_string()),
+                .push("(further errors suppressed)".to_string().into()),
             Ordering::Greater => {}
         }
     }

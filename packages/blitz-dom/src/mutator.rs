@@ -168,6 +168,12 @@ impl DocumentMutator<'_> {
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> NodeId {
         let mut data = ElementData::new(name, attrs);
+        #[cfg(feature = "ahcut")]
+        if let Some(inline) = data.attr(local_name!("style")) {
+            let _ = self
+                .doc
+                .admit_script_style(crate::StyleInput::Declarations, inline);
+        }
         data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
 
         let id = self.doc.create_node(NodeData::Element(Box::new(data)));
@@ -321,6 +327,16 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        #[cfg(feature = "ahcut")]
+        if name.local == local_name!("style")
+            && name.ns == ns!()
+            && self
+                .doc
+                .admit_script_style(crate::StyleInput::Declarations, value)
+                .is_err()
+        {
+            return;
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -418,6 +434,15 @@ impl DocumentMutator<'_> {
 
         if *attr == local_name!("disabled") && element.can_be_disabled() {
             node.disable();
+            return;
+        }
+
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html)
+            && name.ns == ns!()
+            && (tag, attr) == tag_and_attr!("img", "src")
+        {
+            self.doc.select_html_image(node_id);
             return;
         }
 
@@ -554,6 +579,14 @@ impl DocumentMutator<'_> {
             return;
         }
 
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html)
+            && name.ns == ns!()
+            && (tag, attr) == tag_and_attr!("img", "src")
+        {
+            self.doc.select_html_image(node_id);
+            return;
+        }
         if *attr == local_name!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -1214,6 +1247,10 @@ impl<'doc> DocumentMutator<'doc> {
                 return;
             };
 
+            #[cfg(feature = "ahcut")]
+            if element.uses_image_facts() {
+                doc.image_facts_nodes.insert(node_id);
+            }
             // Custom widgets replace the element's built-in tag-specific behaviour
             #[cfg(feature = "custom-widget")]
             let has_custom_widget = element.custom_widget_data().is_some();
@@ -1456,6 +1493,13 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html) && element.name.local == local_name!("img") {
+            if element.image_selection.is_none() {
+                self.doc.select_html_image(target_id);
+            }
+            return;
+        }
         // A checked render records the external image of an SVG and never loads it (see `parse_svg`).
         if cfg!(feature = "ahcut") && element.name.ns == ns!(svg) {
             return;

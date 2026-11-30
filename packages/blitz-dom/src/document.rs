@@ -342,6 +342,16 @@ pub struct BaseDocument {
     /// Value is a list of (node_id, image_type) pairs waiting for the image.
     pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
 
+    /// Image waiters use the requested URL, including when the response was redirected.
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_requests: HashMap<usize, String>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_selection_token: u64,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_completions: std::collections::VecDeque<(NodeId, u64)>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_facts_nodes: HashSet<NodeId>,
+
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
     /// the style traversal and by pseudo-element box construction).
@@ -354,6 +364,8 @@ pub struct BaseDocument {
     // Service providers
     /// Network provider. Can be used to fetch assets.
     pub net_provider: Arc<dyn NetProvider>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) svg_image_budget: Option<crate::SvgImageBudget>,
     /// Navigation provider. Can be used to navigate to a new page (bubbles up the event
     /// on e.g. clicking a Link)
     pub navigation_provider: Arc<dyn NavigationProvider>,
@@ -519,10 +531,20 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            #[cfg(feature = "ahcut")]
+            image_requests: HashMap::new(),
+            #[cfg(feature = "ahcut")]
+            image_selection_token: 0,
+            #[cfg(feature = "ahcut")]
+            image_completions: Default::default(),
+            #[cfg(feature = "ahcut")]
+            image_facts_nodes: HashSet::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
             net_provider,
+            #[cfg(feature = "ahcut")]
+            svg_image_budget: config.svg_image_budget,
             navigation_provider,
             shell_provider,
             html_parser_provider,
@@ -656,17 +678,35 @@ impl BaseDocument {
         tracing::info!("Fetching image {url}");
         self.pending_images
             .insert(url.as_str().to_string(), vec![waiting]);
-        self.net_provider.fetch(
+        let image = ImageHandler::new(image_type);
+        #[cfg(feature = "ahcut")]
+        let image = image.with_svg_budget(self.svg_image_budget.clone());
+        let handler = Box::new(ResourceHandler::new(
+            self.tx.clone(),
             self.id(),
-            self.build_request(url),
-            ResourceHandler::boxed(
-                self.tx.clone(),
-                self.id(),
-                None, // Don't pass node_id, we'll handle it via pending_images
-                self.shell_provider.clone(),
-                ImageHandler::new(image_type),
-            ),
-        );
+            None,
+            self.shell_provider.clone(),
+            image,
+        ));
+        #[cfg(feature = "ahcut")]
+        {
+            self.image_requests
+                .insert(handler.request_id(), url.to_string());
+            let result = match self.net_provider.image_facts(self.id(), &url) {
+                Ok(Some(facts)) if facts.width == 0 || facts.height == 0 => Some(Err(
+                    "IMAGE_REFUSED:use an image with positive intrinsic width and height".into(),
+                )),
+                Ok(Some(facts)) => Some(Ok(Resource::ImageFacts(image_type, facts))),
+                Err(error) => Some(Err(error)),
+                Ok(None) => None,
+            };
+            if let Some(result) = result {
+                handler.respond(url.into(), result);
+                return;
+            }
+        }
+        self.net_provider
+            .fetch(self.id(), self.build_request(url), handler);
     }
 
     pub fn favicon_url(&self) -> Option<String> {
@@ -814,6 +854,14 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+        #[cfg(feature = "ahcut")]
+        if !value.is_empty()
+            && self
+                .admit_script_style(crate::StyleInput::Property, name)
+                .is_err()
+        {
+            return;
+        }
         let node = &mut self.nodes[node_id];
         let did_change = node.element_data_mut().unwrap().set_style_property(
             name,
@@ -1282,6 +1330,10 @@ impl BaseDocument {
         origin: Origin,
         owner: Option<NodeId>,
     ) -> DocumentStyleSheet {
+        #[cfg(feature = "ahcut")]
+        if origin == Origin::Author {
+            let _ = self.admit_script_style(crate::StyleInput::Sheet, css.as_ref());
+        }
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
@@ -1414,14 +1466,24 @@ impl BaseDocument {
             return;
         }
 
+        #[cfg(feature = "ahcut")]
+        let requested_image = self.image_requests.remove(&res.request_id);
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
                 if let Some(face) = self.font_loads.lock().unwrap().get_mut(&res.request_id) {
                     face.status = crate::FontFaceLoadStatus::Error;
                 }
-                if let Some(url) = res.resolved_url.as_ref() {
+                #[cfg(feature = "ahcut")]
+                let failed_image = requested_image.as_ref();
+                #[cfg(not(feature = "ahcut"))]
+                let failed_image = res.resolved_url.as_ref();
+                if let Some(url) = failed_image {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    #[cfg(feature = "ahcut")]
+                    for &(id, kind) in &waiting_nodes {
+                        self.fail_image_waiter(id, kind, url, &err);
+                    }
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
@@ -1441,6 +1503,10 @@ impl BaseDocument {
             }
         };
 
+        #[cfg(feature = "ahcut")]
+        let image_url = requested_image.as_ref().or(res.resolved_url.as_ref());
+        #[cfg(not(feature = "ahcut"))]
+        let image_url = res.resolved_url.as_ref();
         match resource {
             #[cfg(feature = "ahcut")]
             Resource::DeferredStylesheet(parse) => parse.run(),
@@ -1456,11 +1522,17 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
+            #[cfg(feature = "ahcut")]
+            Resource::ImageFacts(_, facts) => {
+                if let Some(url) = image_url {
+                    self.apply_loaded_image(url, ImageData::Facts(facts));
+                }
+            }
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = image_url else {
                     return;
                 };
 
@@ -1471,7 +1543,7 @@ impl BaseDocument {
                 // Create the ImageData and cache it
                 let image = ImageData::Svg(svg);
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = image_url else {
                     return;
                 };
 
@@ -1553,6 +1625,16 @@ impl BaseDocument {
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
+            #[cfg(feature = "ahcut")]
+            if image_type == ImageType::Image
+                && !self.complete_image_selection(
+                    node_id,
+                    Some(url),
+                    crate::ImageSelectionStatus::Loaded,
+                )
+            {
+                continue;
+            }
             let Some(node) = self.get_node_mut(node_id) else {
                 continue;
             };
@@ -1580,10 +1662,18 @@ impl BaseDocument {
                         images.get_mut(idx)
                     });
                     if let Some(Some(layer_image)) = layer_image {
+                        #[cfg(feature = "ahcut")]
+                        if layer_image.url.as_str() != url {
+                            continue;
+                        }
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
                 }
+            }
+            #[cfg(feature = "ahcut")]
+            if matches!(image, ImageData::Facts(_)) {
+                self.image_facts_nodes.insert(node_id);
             }
         }
     }

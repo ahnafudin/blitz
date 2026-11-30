@@ -40,6 +40,10 @@ mod document;
 pub mod node;
 
 mod config;
+#[cfg(feature = "ahcut")]
+mod style_admission;
+#[cfg(feature = "ahcut")]
+pub use style_admission::StyleInput;
 /// CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`, `CSSRule`)
 mod cssom;
 mod debug;
@@ -56,6 +60,10 @@ mod form;
 mod html;
 /// Loading of `<iframe>` elements into sub-documents.
 mod iframe;
+#[cfg(feature = "ahcut")]
+mod image_selection;
+#[cfg(feature = "ahcut")]
+pub use image_selection::{ImageSelection, ImageSelectionStatus};
 /// Integration of taffy and the DOM.
 mod layout;
 mod mutator;
@@ -72,12 +80,18 @@ mod stylo_to_cursor_icon;
 mod stylo_to_kurbo;
 mod stylo_to_parley;
 #[cfg(feature = "ahcut")]
+mod svg_budget;
+#[cfg(feature = "ahcut")]
 pub mod svg_filters;
 #[cfg(feature = "ahcut")]
 mod svg_text;
 #[cfg(feature = "ahcut")]
+pub use svg_budget::{SvgImageBudget, SvgImageLimits};
+#[cfg(feature = "ahcut")]
 pub use svg_text::{SvgImageUse, SvgTextPlace, SvgTextUse};
 mod svg_geometry;
+#[cfg(feature = "ahcut")]
+pub use svg_geometry::NESTED_VIEWPORT_GEOMETRY_REFUSAL;
 pub mod traversal;
 /// Versioned storage for the nodes of the DOM tree.
 mod tree;

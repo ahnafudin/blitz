@@ -48,3 +48,8 @@ kurbo = { workspace = true }
 bytemuck = { workspace = true }
 smallvec = { workspace = true }
 tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+blitz-dom = { workspace = true, features = ["woff"] }
+blitz-html = { workspace = true }
+image = { workspace = true, features = ["png"] }

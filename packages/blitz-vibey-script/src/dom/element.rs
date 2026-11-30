@@ -10,6 +10,8 @@ mod attributes;
 mod form_controls;
 mod geometry;
 mod markup;
+#[cfg(feature = "ahcut")]
+pub(super) mod reflection;
 mod scrolling;
 mod selectors;
 #[cfg(feature = "ahcut")]

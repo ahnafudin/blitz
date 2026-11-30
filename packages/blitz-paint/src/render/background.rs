@@ -1,10 +1,10 @@
-use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
+use super::{ALMOST_OPAQUE, ElementCx, raster_sampler, to_image_quality};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::NodeId;
-use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
+use blitz_dom::node::{ImageResourceData, SpecialElementData};
 use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
 use peniko::{self, BlendMode, Compose, Fill, Mix};
 use style::{
@@ -447,7 +447,7 @@ impl ElementCx<'_, '_> {
         let Some(bg_image) = layer.image_data else {
             return;
         };
-        let ImageData::Svg(svg) = &bg_image.image else {
+        let blitz_dom::node::ImageData::Svg(svg) = &bg_image.image else {
             return;
         };
 
@@ -519,7 +519,7 @@ impl ElementCx<'_, '_> {
         let Some(bg_image) = layer.image_data else {
             return;
         };
-        let ImageData::Raster(image_data) = &bg_image.image else {
+        let Some((width, height)) = bg_image.image.intrinsic_raster_size() else {
             return;
         };
 
@@ -532,8 +532,8 @@ impl ElementCx<'_, '_> {
             (self.box_rect(layer.origin), self.transform)
         };
 
-        let image_width = image_data.width as f64;
-        let image_height = image_data.height as f64;
+        let image_width = f64::from(width);
+        let image_height = f64::from(height);
 
         let (bg_pos, bg_size) = compute_layer_position_and_size(
             layer,
@@ -544,6 +544,14 @@ impl ElementCx<'_, '_> {
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
         let bg_size = bg_size * self.scale;
+
+        if origin_rect.width() <= 0.
+            || origin_rect.height() <= 0.
+            || bg_size.width <= 0.
+            || bg_size.height <= 0.
+        {
+            return;
+        }
 
         let x_ratio = bg_size.width / image_width;
         let y_ratio = bg_size.height / image_height;
@@ -577,6 +585,18 @@ impl ElementCx<'_, '_> {
             });
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
 
+        use BackgroundRepeatKeyword::{Repeat, Round};
+        if x.count == 0 || y.count == 0 {
+            return;
+        }
+        let sampler = raster_sampler(
+            quality,
+            matches!(*repeat_x, Repeat | Round),
+            matches!(*repeat_y, Repeat | Round),
+        );
+        let Some(brush) = self.raster_paint(&bg_image.image, sampler) else {
+            return;
+        };
         for hc in 0..y.count {
             for wc in 0..x.count {
                 let transform = transform.then_translate(Vec2 {
@@ -584,18 +604,6 @@ impl ElementCx<'_, '_> {
                     y: hc as f64 * y.stride,
                 });
 
-                let brush = to_peniko_image(image_data, quality);
-                // Only `repeat` and `round` fill their axis with one repeating brush; a tile drawn on its own
-                // (`no-repeat`, `space`) is a single image along that axis.
-                #[cfg(feature = "ahcut")]
-                let brush = {
-                    use BackgroundRepeatKeyword::{Repeat, Round};
-                    super::single_image_extend(
-                        brush,
-                        matches!(*repeat_x, Repeat | Round),
-                        matches!(*repeat_y, Repeat | Round),
-                    )
-                };
                 scene.fill(
                     peniko::Fill::NonZero,
                     transform,

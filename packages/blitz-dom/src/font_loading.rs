@@ -58,10 +58,16 @@ impl std::ops::DerefMut for FontLoadingState {
 pub type FontFaceLoads = Arc<Mutex<FontLoadingState>>;
 pub struct FontStylesheetState {
     inner: FontFaceLoads,
+    #[cfg(feature = "ahcut")]
+    pub(crate) author_styles: crate::style_admission::StyleAdmission,
 }
 impl FontStylesheetState {
     pub(crate) fn new(inner: FontFaceLoads) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(feature = "ahcut")]
+            author_styles: Default::default(),
+        }
     }
     pub(crate) fn active(&self) -> bool {
         !self.inner.lock().unwrap().invalid
@@ -106,6 +112,9 @@ pub struct FontLoadingSnapshot {
     pub revision: u64,
 }
 impl BaseDocument {
+    /// The diagnostic returned by the font snapshot after a frozen graph is invalidated.
+    pub const INVALIDATED_FONT_GRAPH: &'static str = "STYLESHEET_REBUILD_REQUIRED:a caught style sheet change stopped font loading; declare style sheets in the initial HTML";
+
     pub fn freeze_font_stylesheets(&self) {
         let mut state = self.font_loads.lock().unwrap();
         state.frozen = true;
@@ -139,7 +148,7 @@ impl BaseDocument {
         let (faces, pending, revision) = {
             let state = self.font_loads.lock().unwrap();
             if state.invalid {
-                return Err("STYLESHEET_REBUILD_REQUIRED: invalidated font graph".into());
+                return Err(Self::INVALIDATED_FONT_GRAPH.into());
             }
             (
                 state.faces.values().cloned().collect::<Vec<_>>(),

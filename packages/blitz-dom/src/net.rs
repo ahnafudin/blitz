@@ -87,6 +87,8 @@ pub enum Resource {
     #[cfg(feature = "ahcut")]
     DeferredStylesheet(DeferredStylesheet),
     Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    #[cfg(feature = "ahcut")]
+    ImageFacts(ImageType, blitz_traits::net::ImageFacts),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -164,7 +166,7 @@ impl<T: Send + Sync + 'static> ResourceHandler<T> {
         shell.request_redraw();
     }
 
-    fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
+    pub(crate) fn respond(&self, resolved_url: String, result: Result<Resource, String>) {
         let response = ResourceLoadResponse {
             request_id: self.request_id,
             node_id: self.node_id,
@@ -216,6 +218,8 @@ impl ResourceHandler<StylesheetHandler> {
         if !self.data.font_stylesheets.active() {
             return;
         }
+        #[cfg(feature = "ahcut")]
+        self.data.font_stylesheets.author_styles.check_bytes(&bytes);
         let sheet = Stylesheet::from_bytes(
             &bytes,
             self.data.source_url.clone().into(),
@@ -355,6 +359,12 @@ impl ResourceHandler<NestedStylesheetHandler> {
         if !self.data.loader.font_stylesheets.active() {
             return;
         }
+        #[cfg(feature = "ahcut")]
+        self.data
+            .loader
+            .font_stylesheets
+            .author_styles
+            .check_bytes(&bytes);
         let sheet = ServoArc::new(Stylesheet::from_bytes(
             &bytes,
             UrlExtraData(self.data.url.clone()),
@@ -697,14 +707,31 @@ impl NetHandler for ResourceHandler<DocumentSrcHandler> {
 
 pub struct ImageHandler {
     kind: ImageType,
+    #[cfg(feature = "ahcut")]
+    svg_image_budget: Option<crate::SvgImageBudget>,
 }
 impl ImageHandler {
     pub fn new(kind: ImageType) -> Self {
-        Self { kind }
+        Self {
+            kind,
+            #[cfg(feature = "ahcut")]
+            svg_image_budget: None,
+        }
+    }
+
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn with_svg_budget(mut self, budget: Option<crate::SvgImageBudget>) -> Self {
+        self.svg_image_budget = budget;
+        self
     }
 }
 
 impl NetHandler for ResourceHandler<ImageHandler> {
+    #[cfg(feature = "ahcut")]
+    fn error(self: Box<Self>, url: String, error: String) {
+        self.respond(url, Err(error));
+    }
+
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         let result = self.data.parse(bytes);
         self.respond(resolved_url, result)
@@ -735,7 +762,12 @@ impl ImageHandler {
         #[cfg(feature = "svg")]
         let svg_err = {
             use crate::util::parse_svg;
-            match parse_svg(&bytes, None) {
+            match parse_svg(
+                &bytes,
+                None,
+                #[cfg(feature = "ahcut")]
+                self.svg_image_budget.as_ref(),
+            ) {
                 Ok(svg) => return Ok(Resource::Svg(self.kind, svg)),
                 Err(e) => e.to_string(),
             }

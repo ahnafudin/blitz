@@ -23,20 +23,12 @@ impl ScriptRuntime {
         if due.is_empty() {
             return false;
         }
-        let animation_timestamp = {
-            let state = self.ctx.state.borrow();
-            state
-                .clock
-                .now()
-                .saturating_duration_since(
-                    state
-                        .animation_time_origin
-                        .expect("runtime clock origin initialised"),
-                )
-                .as_secs_f64()
-                * 1000.0
-        };
+        let animation_timestamp = self.ctx.state.borrow().elapsed_millis();
         for mut timer in due {
+            #[cfg(feature = "ahcut")]
+            if !self.ctx.state.borrow_mut().timers.begin_delivery(timer.id) {
+                continue;
+            }
             if timer.animation_frame {
                 timer.args = vec![JsValue::from(animation_timestamp)];
             }
@@ -47,7 +39,10 @@ impl ScriptRuntime {
             {
                 report_js_error(&self.ctx, &mut self.context, "timer callback", &error);
             }
+            #[cfg(feature = "ahcut")]
+            self.run_jobs("timer microtasks");
         }
+        #[cfg(not(feature = "ahcut"))]
         self.run_jobs("timer microtasks");
         true
     }
@@ -92,6 +87,8 @@ pub(super) fn set_timeout(
     };
     let mut state = ctx.state.borrow_mut();
     let now = state.clock.now();
+    #[cfg(feature = "ahcut")]
+    state.sample_hook.record(crate::SampleEffect::Timer);
     let id = state.timers.add(now, delay, None, callback, rest);
     Ok(JsValue::from(id as f64))
 }
@@ -107,6 +104,8 @@ pub(super) fn set_interval(
     };
     let mut state = ctx.state.borrow_mut();
     let now = state.clock.now();
+    #[cfg(feature = "ahcut")]
+    state.sample_hook.record(crate::SampleEffect::Timer);
     let id = state.timers.add(now, delay, Some(delay), callback, rest);
     Ok(JsValue::from(id as f64))
 }
@@ -127,6 +126,10 @@ pub(super) fn request_animation_frame(
     // Keep the scheduling cadence separate from the timestamp observed at delivery.
     let mut state = ctx.state.borrow_mut();
     let now = state.clock.now();
+    #[cfg(feature = "ahcut")]
+    state
+        .sample_hook
+        .record(crate::SampleEffect::AnimationFrame);
     let id = state.timers.add_animation_frame(now, callback);
     Ok(JsValue::from(id as f64))
 }

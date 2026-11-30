@@ -48,6 +48,34 @@ pub struct ScriptDocument {
 }
 
 impl ScriptDocument {
+    /// Observe operations during seek, settle and the jobs these hooks trigger.
+    #[cfg(feature = "ahcut")]
+    pub fn begin_sample_hook(&mut self) {
+        self.runtime.ctx.state.borrow_mut().sample_hook.begin();
+    }
+
+    /// Stop observing and return the first effect the host must act on.
+    #[cfg(feature = "ahcut")]
+    pub fn finish_sample_hook(&mut self) -> Option<crate::SampleEffect> {
+        self.runtime.sample_promise = None;
+        self.runtime.ctx.state.borrow_mut().sample_hook.finish()
+    }
+
+    /// Call the page's seek and optional settle hooks at the same stopped instant.
+    #[cfg(feature = "ahcut")]
+    pub fn start_sample(&mut self, seconds: f64) -> Result<(), &'static str> {
+        self.runtime.start_sample(seconds)?;
+        self.request_redraw();
+        self.arm_timer_thread();
+        Ok(())
+    }
+
+    /// Query the native promise after draining work. A rejection enters the normal error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn sample_settled(&mut self) -> Result<bool, &'static str> {
+        self.runtime.sample_settled()
+    }
+
     /// Parse HTML into a [`ScriptDocument`].
     ///
     /// Note: this does *not* execute any scripts yet. Call
@@ -257,13 +285,27 @@ impl ScriptDocument {
         self.runtime
             .set_ready_state(crate::state::ReadyState::Interactive);
         self.runtime.dispatch_document_event("DOMContentLoaded");
+        self.finish_window_load();
+
+        self.request_redraw();
+        self.arm_timer_thread();
+    }
+
+    fn finish_window_load(&mut self) -> bool {
+        #[cfg(feature = "ahcut")]
+        if !matches!(
+            self.runtime.ctx.state.borrow().ready_state,
+            crate::state::ReadyState::Interactive
+        ) || self.inner.borrow().has_load_blocking_image()
+        {
+            return false;
+        }
         self.runtime
             .set_ready_state(crate::state::ReadyState::Complete);
         self.runtime.install_body_onload_attribute();
         self.runtime.dispatch_window_event("load");
 
-        self.request_redraw();
-        self.arm_timer_thread();
+        true
     }
 
     /// The resolved URLs of the document's external (`<script src="...">`) scripts,
@@ -289,6 +331,43 @@ impl ScriptDocument {
             Some(base) => base.join(src).ok(),
             None => Url::parse(src).ok(),
         }
+    }
+
+    /// Evaluate a trusted installer function and call it with a private `makeRefusal(message)`.
+    /// Install before evaluating page code. Keep the factory inside the SDK closure. Uncaught
+    /// errors it creates carry their original message in [`Self::take_uncaught_errors`].
+    #[cfg(feature = "ahcut")]
+    pub fn install_host_sdk(&mut self, source: &str) {
+        self.runtime.install_host_sdk(source);
+    }
+
+    /// Call a zero-argument method on the private object returned by the installer.
+    /// The embedder chooses the method. Any exception enters the document's ordinary error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn call_host_sdk(&mut self, method: &str) {
+        self.runtime.call_host_sdk(method);
+    }
+
+    /// Read a fixed-size array of counts from a private SDK method, without a microtask checkpoint.
+    #[cfg(feature = "ahcut")]
+    pub fn host_sdk_counters<const N: usize>(&mut self, method: &str) -> Option<[u32; N]> {
+        crate::refusal::counters(
+            self.runtime.host_sdk.as_ref(),
+            method,
+            &mut self.runtime.context,
+        )
+    }
+
+    /// First ordinary unhandled rejection and total count since the last drain.
+    /// Tagged native rejections enter the ordered error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn take_rejection_warnings(&mut self) -> Option<(String, u32)> {
+        self.runtime
+            .ctx
+            .state
+            .borrow_mut()
+            .rejection_warnings
+            .take()
     }
 
     /// Evaluate arbitrary JavaScript code in the document's script context
@@ -317,6 +396,15 @@ impl ScriptDocument {
     /// `tracing` feature is enabled errors are additionally logged via
     /// [`tracing::error!`].
     pub fn take_js_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.runtime.ctx.state.borrow_mut().uncaught_errors)
+            .into_iter()
+            .map(|error| error.message)
+            .collect()
+    }
+
+    /// Drain the same ordered, bounded queue as [`Self::take_js_errors`], retaining native refusal details.
+    #[cfg(feature = "ahcut")]
+    pub fn take_uncaught_errors(&mut self) -> Vec<crate::UncaughtScriptError> {
         std::mem::take(&mut self.runtime.ctx.state.borrow_mut().uncaught_errors)
     }
 
@@ -502,9 +590,17 @@ impl Document for ScriptDocument {
 
         ran |= self.runtime.run_due_timers();
         #[cfg(feature = "ahcut")]
+        {
+            ran |= self.runtime.poll_images();
+        }
+        #[cfg(feature = "ahcut")]
         if self.runtime.poll_font_loads() {
             self.runtime.run_jobs("font completion microtasks");
             ran = true;
+        }
+        #[cfg(feature = "ahcut")]
+        {
+            ran |= self.finish_window_load();
         }
         self.arm_timer_thread();
         ran

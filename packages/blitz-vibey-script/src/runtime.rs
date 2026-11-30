@@ -21,11 +21,21 @@ use modules::BlitzModuleLoader;
 
 mod bootstrap;
 mod css;
+#[cfg(feature = "ahcut")]
+mod deterministic;
 mod events;
 mod fetch;
 #[cfg(feature = "ahcut")]
 mod fonts;
+#[cfg(feature = "ahcut")]
+pub(crate) mod image_events;
+#[cfg(feature = "ahcut")]
+pub(crate) mod images;
 mod modules;
+#[cfg(feature = "ahcut")]
+mod rejections;
+#[cfg(feature = "ahcut")]
+mod sample;
 mod timers;
 mod window;
 
@@ -57,6 +67,16 @@ pub(crate) struct ScriptRuntime {
     pub context: Context,
     pub ctx: DomCtx,
     module_loader: Rc<BlitzModuleLoader>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) sample_promise: Option<boa_engine::object::builtins::JsPromise>,
+    #[cfg(feature = "ahcut")]
+    font_poll: Option<boa_engine::object::JsObject>,
+    #[cfg(feature = "ahcut")]
+    pub(super) host_sdk: Option<boa_engine::object::JsObject>,
+    #[cfg(feature = "ahcut")]
+    rejections: Rc<rejections::Rejections>,
+    #[cfg(feature = "ahcut")]
+    promise_owners: boa_engine::object::builtins::JsWeakMap,
 }
 
 impl ScriptRuntime {
@@ -81,11 +101,17 @@ impl ScriptRuntime {
         // Share the runtime's clock with boa so that `Date` observes the same
         // (possibly virtual) time as timers
         let clock = ctx.state.borrow().clock.clone();
-        let mut context = Context::builder()
+        let clock = crate::clock::BoaClockAdapter::new(clock);
+        #[cfg(feature = "ahcut")]
+        let epoch = clock.base_system_millis;
+        let builder = Context::builder()
             .module_loader(module_loader.clone())
-            .clock(Rc::new(crate::clock::BoaClockAdapter::new(clock)))
-            .build()
-            .expect("failed to build JS context");
+            .clock(Rc::new(clock));
+        #[cfg(feature = "ahcut")]
+        let rejections = Rc::new(rejections::Rejections::default());
+        #[cfg(feature = "ahcut")]
+        let builder = builder.host_hooks(rejections.clone());
+        let mut context = builder.build().expect("failed to build JS context");
         context.insert_data(ctx.clone());
 
         Console::register_with_logger(LogCrateLogger, &mut context)
@@ -116,17 +142,41 @@ impl ScriptRuntime {
         crate::dom::init_protos(&ctx, &mut context);
 
         bootstrap::register_globals(&ctx, base_url, &mut context);
+        #[cfg(feature = "ahcut")]
+        deterministic::install(epoch, &mut context);
 
+        #[cfg(feature = "ahcut")]
+        let promise_owners = boa_engine::object::builtins::JsWeakMap::new(&mut context);
         let mut runtime = Self {
             context,
             ctx,
             module_loader,
+            #[cfg(feature = "ahcut")]
+            sample_promise: None,
+            #[cfg(feature = "ahcut")]
+            font_poll: None,
+            #[cfg(feature = "ahcut")]
+            host_sdk: None,
+            #[cfg(feature = "ahcut")]
+            rejections,
+            #[cfg(feature = "ahcut")]
+            promise_owners,
         };
 
         // Install JavaScript APIs after the native bindings.
         runtime.eval_internal(BOOTSTRAP_JS, "<blitz-bootstrap>");
         #[cfg(feature = "ahcut")]
-        runtime.eval_internal(bootstrap::FONT_LOADING_JS, "<blitz-font-loading>");
+        images::install(&runtime.ctx, &mut runtime.context);
+        #[cfg(feature = "ahcut")]
+        match runtime
+            .context
+            .eval(Source::from_bytes(bootstrap::FONT_LOADING_JS))
+        {
+            Ok(callback) => runtime.font_poll = callback.as_callable(),
+            Err(error) => {
+                report_js_error(&runtime.ctx, &mut runtime.context, "font loading", &error)
+            }
+        }
         runtime.eval_internal(GEOMETRY_JS, "<blitz-geometry>");
 
         runtime
@@ -145,6 +195,26 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn install_host_sdk(&mut self, source: &str) {
+        const DESCRIPTION: &str = "<host SDK>";
+        self.host_sdk = None;
+        match crate::refusal::install_sdk(source, &mut self.context) {
+            Ok(host) => self.host_sdk = host,
+            Err(error) => report_js_error(&self.ctx, &mut self.context, DESCRIPTION, &error),
+        }
+        self.run_jobs(DESCRIPTION);
+    }
+
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn call_host_sdk(&mut self, method: &str) {
+        if let Err(error) =
+            crate::refusal::call_sdk(self.host_sdk.as_ref(), method, &mut self.context)
+        {
+            report_js_error(&self.ctx, &mut self.context, "<host SDK check>", &error);
+        }
+    }
+
     /// Run pending promise jobs (microtasks)
     pub fn run_jobs(&mut self, description: &str) {
         #[cfg(feature = "ahcut")]
@@ -152,14 +222,17 @@ impl ScriptRuntime {
         if let Err(error) = self.context.run_jobs() {
             report_js_error(&self.ctx, &mut self.context, description, &error);
         }
+        #[cfg(feature = "ahcut")]
+        self.finish_rejections();
     }
 
     /// Pump real font completions even when virtual time has not advanced.
     #[cfg(feature = "ahcut")]
     pub fn poll_font_loads(&mut self) -> bool {
-        match self.context.eval(Source::from_bytes(
-            "typeof __blitz_poll_fonts === 'function' && __blitz_poll_fonts()",
-        )) {
+        let Some(poll) = &self.font_poll else {
+            return false;
+        };
+        match poll.call(&boa_engine::JsValue::undefined(), &[], &mut self.context) {
             Ok(changed) => changed.to_boolean(),
             Err(error) => {
                 report_js_error(&self.ctx, &mut self.context, "font completion", &error);
