@@ -33,6 +33,8 @@ pub(crate) mod image_events;
 pub(crate) mod images;
 mod modules;
 #[cfg(feature = "ahcut")]
+mod rejections;
+#[cfg(feature = "ahcut")]
 mod sample;
 mod timers;
 mod window;
@@ -69,6 +71,12 @@ pub(crate) struct ScriptRuntime {
     pub(crate) sample_promise: Option<boa_engine::object::builtins::JsPromise>,
     #[cfg(feature = "ahcut")]
     font_poll: Option<boa_engine::object::JsObject>,
+    #[cfg(feature = "ahcut")]
+    pub(super) host_sdk: Option<boa_engine::object::JsObject>,
+    #[cfg(feature = "ahcut")]
+    rejections: Rc<rejections::Rejections>,
+    #[cfg(feature = "ahcut")]
+    promise_owners: boa_engine::object::builtins::JsWeakMap,
 }
 
 impl ScriptRuntime {
@@ -96,11 +104,14 @@ impl ScriptRuntime {
         let clock = crate::clock::BoaClockAdapter::new(clock);
         #[cfg(feature = "ahcut")]
         let epoch = clock.base_system_millis;
-        let mut context = Context::builder()
+        let builder = Context::builder()
             .module_loader(module_loader.clone())
-            .clock(Rc::new(clock))
-            .build()
-            .expect("failed to build JS context");
+            .clock(Rc::new(clock));
+        #[cfg(feature = "ahcut")]
+        let rejections = Rc::new(rejections::Rejections::default());
+        #[cfg(feature = "ahcut")]
+        let builder = builder.host_hooks(rejections.clone());
+        let mut context = builder.build().expect("failed to build JS context");
         context.insert_data(ctx.clone());
 
         Console::register_with_logger(LogCrateLogger, &mut context)
@@ -134,6 +145,8 @@ impl ScriptRuntime {
         #[cfg(feature = "ahcut")]
         deterministic::install(epoch, &mut context);
 
+        #[cfg(feature = "ahcut")]
+        let promise_owners = boa_engine::object::builtins::JsWeakMap::new(&mut context);
         let mut runtime = Self {
             context,
             ctx,
@@ -142,6 +155,12 @@ impl ScriptRuntime {
             sample_promise: None,
             #[cfg(feature = "ahcut")]
             font_poll: None,
+            #[cfg(feature = "ahcut")]
+            host_sdk: None,
+            #[cfg(feature = "ahcut")]
+            rejections,
+            #[cfg(feature = "ahcut")]
+            promise_owners,
         };
 
         // Install JavaScript APIs after the native bindings.
@@ -179,10 +198,21 @@ impl ScriptRuntime {
     #[cfg(feature = "ahcut")]
     pub(crate) fn install_host_sdk(&mut self, source: &str) {
         const DESCRIPTION: &str = "<host SDK>";
-        if let Err(error) = crate::refusal::install_sdk(source, &mut self.context) {
-            report_js_error(&self.ctx, &mut self.context, DESCRIPTION, &error);
+        self.host_sdk = None;
+        match crate::refusal::install_sdk(source, &mut self.context) {
+            Ok(host) => self.host_sdk = host,
+            Err(error) => report_js_error(&self.ctx, &mut self.context, DESCRIPTION, &error),
         }
         self.run_jobs(DESCRIPTION);
+    }
+
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn call_host_sdk(&mut self, method: &str) {
+        if let Err(error) =
+            crate::refusal::call_sdk(self.host_sdk.as_ref(), method, &mut self.context)
+        {
+            report_js_error(&self.ctx, &mut self.context, "<host SDK check>", &error);
+        }
     }
 
     /// Run pending promise jobs (microtasks)
@@ -192,6 +222,8 @@ impl ScriptRuntime {
         if let Err(error) = self.context.run_jobs() {
             report_js_error(&self.ctx, &mut self.context, description, &error);
         }
+        #[cfg(feature = "ahcut")]
+        self.finish_rejections();
     }
 
     /// Pump real font completions even when virtual time has not advanced.

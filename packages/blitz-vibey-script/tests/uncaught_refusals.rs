@@ -68,6 +68,24 @@ fn the_host_sdk_issues_refusals_by_identity_before_the_first_page_script() {
 }
 
 #[test]
+fn the_embedder_calls_the_private_object_returned_by_its_installer() {
+    let mut doc = document();
+    doc.install_host_sdk("(makeRefusal) => Object.freeze({check() { throw makeRefusal('INPUT_REFUSED:use a number') }})");
+    doc.call_host_sdk("check");
+    let errors = doc.take_uncaught_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].refusal.as_deref(),
+        Some("INPUT_REFUSED:use a number")
+    );
+    doc.install_host_sdk("() => {}");
+    doc.call_host_sdk("check");
+    let errors = doc.take_uncaught_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].refusal.is_none());
+}
+
+#[test]
 fn a_broken_trusted_installer_reports_an_ordinary_exception() {
     for source in ["(", "null", "() => { throw Error('setup failed') }"] {
         let mut doc = ScriptDocument::from_html("<body>", DocumentConfig::default());
@@ -141,4 +159,137 @@ fn the_typed_and_text_drains_share_the_bound_and_the_overflow_marker() {
     assert_eq!(entries[256].message, "(further errors suppressed)");
     assert!(entries.iter().all(|entry| entry.refusal.is_none()));
     assert!(doc.take_js_errors().is_empty());
+}
+
+#[test]
+fn private_sdk_counters_require_a_dense_array_of_exact_unsigned_integers() {
+    let mut doc = document();
+    doc.install_host_sdk("() => ({valid: () => [0, 4294967295], negative: () => [-1, 1], fraction: () => [1, 0.1], wide: () => [0, 4294967296], sparse: () => Array(2), text: () => ['0', 1], short: () => [1], accessor: () => Object.defineProperty([0, 1], 0, {get() {return 0}})})");
+    assert_eq!(doc.host_sdk_counters("valid"), Some([0, u32::MAX]));
+    for method in [
+        "negative", "fraction", "wide", "sparse", "text", "short", "accessor", "absent",
+    ] {
+        assert_eq!(doc.host_sdk_counters::<2>(method), None, "{method}");
+    }
+}
+
+#[test]
+fn only_rejections_still_unhandled_after_microtasks_are_reported() {
+    let mut doc = document();
+    doc.install_host_sdk("make => { globalThis.decline = msg => { throw make(msg) } }");
+    doc.eval("const handled = Promise.reject('caught'); Promise.resolve().then(() => handled.catch(() => {})); Promise.resolve().then(() => decline('caught:tag')).catch(() => {})");
+    assert!(doc.take_uncaught_errors().is_empty());
+    assert!(doc.take_rejection_warnings().is_none());
+    doc.eval("Promise.reject('ordinary reason'); Promise.resolve().then(() => decline('ONE:first')); Promise.reject('second warning'); (async () => decline('TWO:second'))()");
+    let errors = doc.take_uncaught_errors();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|e| e.refusal.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("TWO:second"), Some("ONE:first")]
+    );
+    let (message, count) = doc.take_rejection_warnings().unwrap();
+    assert!(message.contains("ordinary reason"));
+    assert_eq!(count, 2);
+    assert!(doc.take_rejection_warnings().is_none());
+}
+
+#[test]
+fn runtime_owned_module_and_sample_rejections_have_one_report() {
+    let mut doc = ScriptDocument::from_html(
+        "<body><script type='module'>throw Error('module failed')</script></body>",
+        Default::default(),
+    );
+    doc.execute_scripts();
+    let errors = doc.take_uncaught_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(doc.take_rejection_warnings().is_none());
+    doc.install_host_sdk(
+        "make => { globalThis.decline = () => { throw make('SAMPLE:use another value') } }",
+    );
+    doc.eval("function __seek() {}");
+    for (hook, expected) in [
+        ("async () => { throw Error('sample failed') }", None),
+        ("async () => decline()", Some("SAMPLE:use another value")),
+    ] {
+        doc.eval(&format!("globalThis.__settle = {hook}"));
+        doc.begin_sample_hook();
+        doc.start_sample(0.0).unwrap();
+        assert!(doc.sample_settled().unwrap());
+        let errors = doc.take_uncaught_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].refusal.as_deref(), expected);
+        assert!(doc.take_rejection_warnings().is_none());
+        doc.finish_sample_hook();
+    }
+}
+
+#[test]
+fn module_rejections_are_errors_at_immediate_and_later_checkpoints() {
+    for delayed in [false, true] {
+        let wait = if delayed {
+            "await new Promise(resolve => { globalThis.resumeModule = resolve });"
+        } else {
+            ""
+        };
+        for (fail, expected) in [
+            ("throw Error('module failed')", None),
+            ("decline()", Some("MODULE:use another value")),
+        ] {
+            let html = format!("<body><script type='module'>{wait} {fail}</script></body>");
+            let mut doc = ScriptDocument::from_html(&html, Default::default());
+            doc.install_host_sdk(
+                "make => { globalThis.decline = () => { throw make('MODULE:use another value') } }",
+            );
+            doc.execute_scripts();
+            if delayed {
+                assert!(doc.take_uncaught_errors().is_empty());
+                assert!(doc.take_rejection_warnings().is_none());
+                doc.eval("resumeModule()");
+            }
+            let errors = doc.take_uncaught_errors();
+            assert_eq!(errors.len(), 1, "{fail}, delayed={delayed}: {errors:?}");
+            assert!(errors[0].message.contains("<inline module>"), "{errors:?}");
+            assert_eq!(errors[0].refusal.as_deref(), expected);
+            doc.eval("0");
+            assert!(doc.take_uncaught_errors().is_empty());
+            assert!(doc.take_rejection_warnings().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_late_rejection_from_an_abandoned_sample_leaves_the_next_sample_alone() {
+    for reason in ["Error('late sample')", "taggedReason"] {
+        let mut doc = document();
+        doc.install_host_sdk(
+            "make => { globalThis.taggedReason = make('SAMPLE:use another value') }",
+        );
+        doc.eval("function __seek() {} globalThis.__settle = () => new Promise((_, reject) => { globalThis.rejectOld = reject })");
+        doc.begin_sample_hook();
+        doc.start_sample(0.0).unwrap();
+        assert!(!doc.sample_settled().unwrap());
+        // The host has failed the request at its deadline and ends observation.
+        doc.finish_sample_hook();
+        doc.eval("globalThis.__settle = () => new Promise((_, reject) => { globalThis.rejectCurrent = reject })");
+        doc.begin_sample_hook();
+        doc.start_sample(1.0).unwrap();
+        doc.eval(&format!("rejectOld({reason})"));
+        assert!(!doc.sample_settled().unwrap());
+        assert!(doc.take_uncaught_errors().is_empty());
+        assert!(doc.take_rejection_warnings().is_none());
+        doc.eval("rejectCurrent(taggedReason); Promise.reject('ordinary page warning')");
+        assert!(doc.sample_settled().unwrap());
+        let errors = doc.take_uncaught_errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].refusal.as_deref(),
+            Some("SAMPLE:use another value")
+        );
+        let (message, count) = doc.take_rejection_warnings().unwrap();
+        assert_eq!(count, 1);
+        assert!(message.contains("ordinary page warning"));
+        doc.finish_sample_hook();
+    }
 }
