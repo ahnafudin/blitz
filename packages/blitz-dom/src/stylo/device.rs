@@ -79,8 +79,12 @@ pub(crate) fn make_device(
 }
 
 /// A random per-document key for hashing the inputs of CSS `random()` functions, so that
-/// their values differ between documents.
+/// their values differ between documents. With `ahcut` the key is fixed: Stylo's `ahcut` feature
+/// refuses `random()`, and a fixed key keeps any later opt-in the same in every document.
 fn document_random_hasher_key() -> (u64, u64) {
+    if cfg!(feature = "ahcut") {
+        return (0, 0);
+    }
     let state = std::collections::hash_map::RandomState::new();
     (state.hash_one(0u8), state.hash_one(1u8))
 }
