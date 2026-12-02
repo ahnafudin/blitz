@@ -7510,7 +7510,7 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.43.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
@@ -7636,7 +7636,7 @@ dependencies = [
 [[package]]
 name = "servo_arc"
 version = "0.6.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "serde",
  "stable_deref_trait",
@@ -8088,7 +8088,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -8147,7 +8147,7 @@ dependencies = [
 [[package]]
 name = "stylo_atoms"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "string_cache 0.11.0",
  "string_cache_codegen",
@@ -8156,7 +8156,7 @@ dependencies = [
 [[package]]
 name = "stylo_derive"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -8168,7 +8168,7 @@ dependencies = [
 [[package]]
 name = "stylo_dom"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "bitflags 2.13.2",
  "stylo_malloc_size_of",
@@ -8177,7 +8177,7 @@ dependencies = [
 [[package]]
 name = "stylo_malloc_size_of"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "app_units",
  "cssparser",
@@ -8196,7 +8196,7 @@ dependencies = [
 [[package]]
 name = "stylo_static_prefs"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "toml",
 ]
@@ -8214,7 +8214,7 @@ dependencies = [
 [[package]]
 name = "stylo_traits"
 version = "0.25.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -8655,7 +8655,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "to_shmem"
 version = "0.8.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "cssparser",
  "hashbrown 0.17.1",
@@ -8669,7 +8669,7 @@ dependencies = [
 [[package]]
 name = "to_shmem_derive"
 version = "0.3.0"
-source = "git+https://github.com/ahnafudin/stylo?rev=f469b37a452412e76f56ae4f413903a0e4694c61#f469b37a452412e76f56ae4f413903a0e4694c61"
+source = "git+https://github.com/ahnafudin/stylo?rev=efcd6c959c90ed822cb6624ca2cea98baa77f91b#efcd6c959c90ed822cb6624ca2cea98baa77f91b"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",

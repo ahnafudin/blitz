@@ -313,17 +313,17 @@ pixels_window_renderer = { git = "https://github.com/ahnafudin/anyrender", rev =
 softbuffer_window_renderer = { git = "https://github.com/ahnafudin/anyrender", rev = "0ccf03d084357b48589c6d96cbb1ab5a2ca222ff" }
 wgpu_context = { git = "https://github.com/ahnafudin/anyrender", rev = "0ccf03d084357b48589c6d96cbb1ab5a2ca222ff" }
 
-selectors = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-servo_arc = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_atoms = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_derive = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_dom = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_malloc_size_of = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_static_prefs = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-stylo_traits = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-to_shmem = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
-to_shmem_derive = { git = "https://github.com/ahnafudin/stylo", rev = "f469b37a452412e76f56ae4f413903a0e4694c61" }
+selectors = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+servo_arc = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_atoms = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_derive = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_dom = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_malloc_size_of = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_static_prefs = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+stylo_traits = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+to_shmem = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
+to_shmem_derive = { git = "https://github.com/ahnafudin/stylo", rev = "efcd6c959c90ed822cb6624ca2cea98baa77f91b" }
 
 glifo = { git = "https://github.com/ahnafudin/vello", rev = "e8c900d0a8ca59d28b93eba074e32709d4924631" }
 vello_common = { git = "https://github.com/ahnafudin/vello", rev = "e8c900d0a8ca59d28b93eba074e32709d4924631" }
