@@ -1605,6 +1605,10 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
+        // Matched before the button branch, so the node borrow ends before the tree is mutated.
+        #[cfg(feature = "file-input")]
+        let is_file_input = matches!((tagname, type_attr), ("input", Some("file")));
+
         // Add content of "value" attribute as a text node child if:
         //   - Tag name is
         if let ("input", Some("button" | "submit" | "reset"), Some(value)) =
@@ -1615,7 +1619,7 @@ impl<'doc> DocumentMutator<'doc> {
             self.append_children(target_id, &[id]);
         }
         #[cfg(feature = "file-input")]
-        if let ("input", Some("file")) = (tagname, type_attr) {
+        if is_file_input {
             let button_id = self.create_element(
                 qual_name!("button", html),
                 vec![
