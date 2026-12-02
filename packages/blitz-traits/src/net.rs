@@ -23,6 +23,13 @@ pub struct ImageFacts {
     pub has_alpha: bool,
 }
 
+/// The project row of an SVG image, registered with the paint sink each time the image is painted.
+#[cfg(feature = "ahcut")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvgSource {
+    pub asset: u32,
+}
+
 /// A type that fetches resources for a Document.
 ///
 /// This may be over the network via http(s), via the filesystem, or some other method.
@@ -33,6 +40,12 @@ pub trait NetProvider: Send + Sync + 'static {
     #[cfg(feature = "ahcut")]
     fn image_facts(&self, _doc_id: usize, _url: &Url) -> Result<Option<ImageFacts>, String> {
         Ok(None)
+    }
+
+    /// The project row of the SVG this provider served for `url`, if it has one.
+    #[cfg(feature = "ahcut")]
+    fn image_source(&self, _doc_id: usize, _url: &Url) -> Option<u32> {
+        None
     }
 
     /// Whether this provider is a no-op (e.g. `DummyNetProvider`) that will never

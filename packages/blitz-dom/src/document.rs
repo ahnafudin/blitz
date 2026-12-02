@@ -1540,14 +1540,21 @@ impl BaseDocument {
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
-                // Create the ImageData and cache it
-                let image = ImageData::Svg(svg);
-
                 let Some(url) = image_url else {
                     return;
                 };
+                // The row rides with the cached data to every element, background and mask that paints it.
+                #[cfg(feature = "ahcut")]
+                let svg = {
+                    let mut svg = svg;
+                    svg.source = Url::parse(url)
+                        .ok()
+                        .and_then(|parsed| self.net_provider.image_source(self.id(), &parsed));
+                    svg
+                };
 
-                self.apply_loaded_image(url, image);
+                // Create the ImageData and cache it
+                self.apply_loaded_image(url, ImageData::Svg(svg));
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {

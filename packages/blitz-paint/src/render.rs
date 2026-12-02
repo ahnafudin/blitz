@@ -344,13 +344,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
     /// Paint an SVG image as its own isolated group, so blend modes inside the image
     /// composite with the image's own content rather than the page behind it.
+    /// Every path that paints `ImageData::Svg` must come through here, so the sink sees each painted project row.
     #[cfg(feature = "svg")]
     pub(crate) fn draw_svg_image(
         &self,
         scene: &mut impl PaintScene,
-        tree: &anyrender_svg::usvg::Tree,
+        svg: &blitz_dom::node::SvgImageData,
         transform: Affine,
     ) {
+        // A sink without sources refuses the kind and records none. Nothing registered outlives the call.
+        #[cfg(feature = "ahcut")]
+        if let Some(asset) = svg.source
+            && let Ok(id) =
+                scene.try_register_custom_resource(Box::new(blitz_traits::net::SvgSource { asset }))
+        {
+            scene.unregister_resource(id);
+        }
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
         self.layer_manager.maybe_with_layer(
             scene,
@@ -366,7 +375,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             ),
             None,
             None,
-            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+            |scene| anyrender_svg::render_svg_tree(scene, &svg.tree, transform),
         );
     }
 
@@ -1449,7 +1458,7 @@ impl ElementCx<'_, '_> {
                 x_offset.px(),
                 y_offset.px(),
                 |scene| {
-                    self.draw_svg_image(scene, &svg.tree, transform);
+                    self.draw_svg_image(scene, svg, transform);
                 },
             );
             return;
@@ -1475,7 +1484,7 @@ impl ElementCx<'_, '_> {
             None,
             None,
             |scene| {
-                self.draw_svg_image(scene, &svg.tree, transform);
+                self.draw_svg_image(scene, svg, transform);
             },
         );
     }
