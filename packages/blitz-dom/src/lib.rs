@@ -45,7 +45,7 @@ mod style_admission;
 #[cfg(feature = "ahcut")]
 pub use style_admission::StyleInput;
 #[cfg(feature = "ahcut")]
-pub use style_admission::{SYSTEM_COLOURS, admits_color_scheme};
+pub use style_admission::{SYSTEM_COLOURS, admits_color_scheme, reads_viewer_value};
 /// CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`, `CSSRule`)
 mod cssom;
 mod debug;

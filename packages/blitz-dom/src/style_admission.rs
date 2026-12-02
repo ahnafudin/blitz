@@ -11,8 +11,9 @@ const KEYFRAMES: &str = "CSS_KEYFRAMES_REFUSED:write the animation on the timeli
 const TEXT_STROKE: &str = "STYLE_PROPERTY_REFUSED:use filled text or an outlined SVG path";
 const MEDIA_ENVIRONMENT: &str = "CSS_MEDIA_ENVIRONMENT_REFUSED:use width, height, aspect-ratio or orientation: the stage, not the viewer's screen or settings";
 const VIEWER: &str = "CSS_VIEWER_SETTING_REFUSED:use explicit colours and color-scheme light: the webview follows the viewer's theme and system colours";
-/// The CSS system colours, current and deprecated. The webview renderer answers each from the viewer's theme.
-pub const SYSTEM_COLOURS: [&str; 42] = [
+/// The CSS system colours, current and deprecated, and `-webkit-focus-ring-color` (the OS accent on macOS). The
+/// webview renderer answers each from the viewer's theme.
+pub const SYSTEM_COLOURS: [&str; 43] = [
     "Canvas",
     "CanvasText",
     "LinkText",
@@ -55,6 +56,7 @@ pub const SYSTEM_COLOURS: [&str; 42] = [
     "Window",
     "WindowFrame",
     "WindowText",
+    "-webkit-focus-ring-color",
 ];
 /// Properties whose values are names or text, where a system colour's word is not a colour.
 const NAME_PROPERTIES: [&str; 31] = [
@@ -219,6 +221,14 @@ fn reads_viewer(input: &mut Parser, names: bool) -> bool {
         }
     }
     found
+}
+
+/// Whether a colour value outside CSS reads the viewer's theme, with the declaration rule's own tokens: for the
+/// embedder's colour attributes (`fill`, `stroke`, `bgcolor` ...), where `light-dark(...)`, `color-mix(in srgb,
+/// Canvas 50%, red)`, `rgb(from Canvas r g b)` or a paint fallback `url(#g) Canvas` hide a system colour.
+#[cfg(feature = "ahcut")]
+pub fn reads_viewer_value(value: &str) -> bool {
+    reads_viewer(&mut Parser::new(value), false)
 }
 
 /// A media query list that reads only the stage (S6 addendum 7): the types `all`, `screen` and `print`; the features

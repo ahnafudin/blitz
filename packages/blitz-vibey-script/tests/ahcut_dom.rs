@@ -376,6 +376,12 @@ fn viewer_settings_outside_media_queries_are_refused() {
             "",
             Some(VIEWER),
         ),
+        (
+            "<style>p{outline-color:-webkit-focus-ring-color}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
         ("", "color:CanvasText", "", Some(VIEWER)),
         ("", "", "el.style.color='GrayText'", Some(VIEWER)),
         (
@@ -403,6 +409,20 @@ fn viewer_settings_outside_media_queries_are_refused() {
             expected,
             "head={head}, inline={inline}, write={write}"
         );
+    }
+    // The embedder's colour attributes go through the same tokens.
+    for (value, viewer) in [
+        ("Canvas", true),
+        ("light-dark(red, blue)", true),
+        ("color-mix(in srgb, Canvas 50%, red)", true),
+        ("rgb(from Canvas r g b)", true),
+        ("url(#g) Canvas", true),
+        ("-WEBKIT-FOCUS-RING-COLOR", true),
+        ("#123456", false),
+        ("url(#Canvas)", false),
+        ("rebeccapurple", false),
+    ] {
+        assert_eq!(blitz_dom::reads_viewer_value(value), viewer, "{value}");
     }
     for (value, admitted) in [
         ("normal", true),
