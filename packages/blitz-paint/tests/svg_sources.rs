@@ -12,17 +12,28 @@ use blitz_dom::{
 };
 use blitz_html::HtmlDocument;
 use blitz_traits::{
-    net::{Bytes, NetHandler, NetProvider, Request, SvgSource, Url},
+    net::{Bytes, ImageFacts, NetHandler, NetProvider, Request, SvgSource, Url},
     shell::Viewport,
 };
 use std::{any::Any, sync::Arc};
 
 const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="blue"/></svg>"#;
 
-/// Serves every SVG it is asked for. Only `a`-`d` have a project row.
+const RASTER: ImageFacts = ImageFacts {
+    asset: 9,
+    width: 10,
+    height: 10,
+    has_alpha: false,
+};
+
+/// Serves every SVG it is asked for. Only `a`-`d` have a project row. `r.png` is a project raster known by its facts.
 struct Svgs;
 
 impl NetProvider for Svgs {
+    fn image_facts(&self, _: usize, url: &Url) -> Result<Option<ImageFacts>, String> {
+        Ok((url.path() == "/r.png").then_some(RASTER))
+    }
+
     fn fetch(&self, _: usize, request: Request, handler: Box<dyn NetHandler>) {
         handler.bytes(request.url.into(), Bytes::from_static(SVG));
     }
@@ -39,10 +50,12 @@ impl NetProvider for Svgs {
 }
 
 /// A sink that keeps the row of every `SvgSource` registered with it, and which of them are still registered.
+/// It also binds project rasters, whose registrations the caller releases once per frame.
 #[derive(Default)]
 struct Sources {
     painted: Vec<u32>,
     live: Vec<ResourceId>,
+    rasters: Vec<u32>,
 }
 
 impl RenderContext for Sources {
@@ -50,6 +63,10 @@ impl RenderContext for Sources {
         &mut self,
         resource: Box<dyn Any>,
     ) -> Result<ResourceId, RegisterResourceError> {
+        if let Some(facts) = resource.downcast_ref::<ImageFacts>() {
+            self.rasters.push(facts.asset);
+            return Ok(ResourceId::new());
+        }
         let source = resource
             .downcast::<SvgSource>()
             .map_err(|_| RegisterResourceErrorKind::UnsupportedResourceKind)?;
@@ -152,13 +169,19 @@ impl PaintScene for Sources {
 
 /// A page whose SVG images reach the element, background and mask paths, settled with its images loaded.
 fn page() -> HtmlDocument {
-    let mut doc = HtmlDocument::from_html(
+    load(
         r#"<!doctype html><style>
         body{margin:0} img,div{display:block;width:10px;height:10px}
         #bg{background-image:url(b.svg)} #masked{background:red;mask-image:url(c.svg)}
         </style><img id="first" src="a.svg"><div id="bg"></div><div id="masked"></div>
         <img id="again" src="a.svg"><svg id="inline" width="10" height="10"><rect width="10" height="10"/></svg>
         <img id="hidden" src="d.svg" style="display:none"><img id="unlisted" src="plain.svg">"#,
+    )
+}
+
+fn load(html: &str) -> HtmlDocument {
+    let mut doc = HtmlDocument::from_html(
+        html,
         DocumentConfig {
             base_url: Some("https://assets.invalid/".into()),
             viewport: Some(Viewport {
@@ -220,4 +243,19 @@ fn a_sink_without_sources_still_paints_every_svg() {
     let mut scene = Scene::new();
     blitz_paint::try_paint_scene(&mut scene, &mut doc, 1.0, 100, 100, 0, 0).unwrap();
     assert!(!scene.commands.is_empty());
+}
+
+#[test]
+fn a_page_with_a_project_raster_registers_each_svg_row_once_in_its_binding_paint() {
+    // A project raster makes the painter walk the page once through a null painter before it binds the raster
+    // and paints into the sink. Only the sink's paint registers the SVG row.
+    let mut doc = load(
+        r#"<!doctype html><style>body{margin:0} img{display:block;width:10px;height:10px}</style>
+        <img src="r.png"><img src="a.svg">"#,
+    );
+    let mut sink = Sources::default();
+    blitz_paint::try_paint_scene(&mut sink, &mut doc, 1.0, 100, 100, 0, 0).unwrap();
+    assert_eq!(sink.rasters, [RASTER.asset]);
+    assert_eq!(sink.painted, [1]);
+    assert!(sink.live.is_empty(), "a registration outlived its paint");
 }
