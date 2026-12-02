@@ -747,6 +747,12 @@ impl BaseDocument {
         #[cfg(feature = "ahcut")]
         if !value.is_empty() {
             self.admit_script_style(crate::StyleInput::Property, property)
+                .and_then(|()| {
+                    self.admit_script_style(
+                        crate::StyleInput::Declarations,
+                        &format!("{property}:{value}"),
+                    )
+                })
                 .map_err(|_| CssomError::NotSupported)?;
         }
         if self.refuse_frozen_font_stylesheet_mutation() {

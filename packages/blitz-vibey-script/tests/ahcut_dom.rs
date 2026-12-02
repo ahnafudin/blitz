@@ -326,6 +326,98 @@ fn a_media_attribute_other_than_all_or_screen_is_refused() {
     }
 }
 
+/// The webview renderer answers `light-dark()`, `color-scheme` with `dark` and every system colour from the viewer's
+/// theme, so each is refused in a sheet, a style attribute and a script's inline style write; `color-scheme`
+/// `normal`, `light` and `only light`, a system colour's word in a name, and plain colours stay admitted.
+#[test]
+fn viewer_settings_outside_media_queries_are_refused() {
+    const VIEWER: &str = "CSS_VIEWER_SETTING_REFUSED:use explicit colours and color-scheme light: the webview follows the viewer's theme and system colours";
+    for (head, inline, write, expected) in [
+        (
+            "<style>p{color:light-dark(red, blue)}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        (
+            "<style>:root{color-scheme: light dark}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        (
+            "<style>:root{color-scheme: only dark}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        ("<style>p{color:Canvas}</style>", "", "", Some(VIEWER)),
+        (
+            "<style>p{background:linear-gradient(HIGHLIGHT, red)}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        (
+            "<style>p{border:1px solid buttontext}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        (
+            "<style>p{--accent: AccentColor}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        (
+            "<style>@media (width > 1px){p{outline-color:Mark}}</style>",
+            "",
+            "",
+            Some(VIEWER),
+        ),
+        ("", "color:CanvasText", "", Some(VIEWER)),
+        ("", "", "el.style.color='GrayText'", Some(VIEWER)),
+        (
+            "",
+            "",
+            "el.style.setProperty('background', 'light-dark(#fff, #000)')",
+            Some(VIEWER),
+        ),
+        (
+            "<style>:root{color-scheme: light} p{color-scheme: only light !IMPORTANT} div{color-scheme: normal} p{color:red;background:#123;font-family:Menu;animation-name:Highlight}</style>",
+            "",
+            "el.style.color='rgb(1, 2, 3)'",
+            None,
+        ),
+    ] {
+        let page =
+            format!("<!doctype html><head>{head}</head><p id='el' style='{inline}'>text</p>");
+        let mut doc = ScriptDocument::from_html(&page, DocumentConfig::default());
+        doc.execute_scripts();
+        doc.eval(&format!(
+            "const el=document.getElementById('el');try{{{write}}}catch(e){{}}"
+        ));
+        assert_eq!(
+            doc.inner().script_style_refusal(),
+            expected,
+            "head={head}, inline={inline}, write={write}"
+        );
+    }
+    for (value, admitted) in [
+        ("normal", true),
+        (" Light ", true),
+        ("only light", true),
+        ("light only", true),
+        ("", true),
+        ("dark", false),
+        ("light dark", false),
+        ("only dark", false),
+    ] {
+        assert_eq!(blitz_dom::admits_color_scheme(value), admitted, "{value}");
+    }
+}
+
 /// A browser focuses an `autofocus` element when it is mounted. A frame must not depend on focus, so the document
 /// keeps the refusal instead, focuses nothing and queues no event: a focus handler that would remove its element and
 /// leave a mark never runs.

@@ -10,6 +10,86 @@ use std::sync::OnceLock;
 const KEYFRAMES: &str = "CSS_KEYFRAMES_REFUSED:write the animation on the timeline in __seek";
 const TEXT_STROKE: &str = "STYLE_PROPERTY_REFUSED:use filled text or an outlined SVG path";
 const MEDIA_ENVIRONMENT: &str = "CSS_MEDIA_ENVIRONMENT_REFUSED:use width, height, aspect-ratio or orientation: the stage, not the viewer's screen or settings";
+const VIEWER: &str = "CSS_VIEWER_SETTING_REFUSED:use explicit colours and color-scheme light: the webview follows the viewer's theme and system colours";
+/// The CSS system colours, current and deprecated. The webview renderer answers each from the viewer's theme.
+pub const SYSTEM_COLOURS: [&str; 42] = [
+    "Canvas",
+    "CanvasText",
+    "LinkText",
+    "VisitedText",
+    "ActiveText",
+    "ButtonFace",
+    "ButtonText",
+    "ButtonBorder",
+    "Field",
+    "FieldText",
+    "Highlight",
+    "HighlightText",
+    "SelectedItem",
+    "SelectedItemText",
+    "Mark",
+    "MarkText",
+    "GrayText",
+    "AccentColor",
+    "AccentColorText",
+    "ActiveBorder",
+    "ActiveCaption",
+    "AppWorkspace",
+    "Background",
+    "ButtonHighlight",
+    "ButtonShadow",
+    "CaptionText",
+    "InactiveBorder",
+    "InactiveCaption",
+    "InactiveCaptionText",
+    "InfoBackground",
+    "InfoText",
+    "Menu",
+    "MenuText",
+    "Scrollbar",
+    "ThreeDDarkShadow",
+    "ThreeDFace",
+    "ThreeDHighlight",
+    "ThreeDLightShadow",
+    "ThreeDShadow",
+    "Window",
+    "WindowFrame",
+    "WindowText",
+];
+/// Properties whose values are names or text, where a system colour's word is not a colour.
+const NAME_PROPERTIES: [&str; 31] = [
+    "font-family",
+    "font",
+    "animation-name",
+    "animation",
+    "grid-area",
+    "grid-template-areas",
+    "grid-row",
+    "grid-column",
+    "grid-row-start",
+    "grid-row-end",
+    "grid-column-start",
+    "grid-column-end",
+    "counter-reset",
+    "counter-increment",
+    "counter-set",
+    "list-style-type",
+    "list-style",
+    "view-transition-name",
+    "view-transition-class",
+    "container-name",
+    "container",
+    "anchor-name",
+    "position-anchor",
+    "transition-property",
+    "transition",
+    "will-change",
+    "page",
+    "timeline-scope",
+    "scroll-timeline-name",
+    "view-timeline-name",
+    "animation-timeline",
+];
 const MEDIA_ATTRIBUTE: &str =
     "CSS_MEDIA_ATTRIBUTE_REFUSED:use no media attribute, all or screen; put conditions in @media";
 
@@ -96,6 +176,49 @@ fn stroke(name: &str) -> Option<&'static str> {
     .iter()
     .any(|p| name.eq_ignore_ascii_case(p))
     .then_some(TEXT_STROKE)
+}
+
+/// A `color-scheme` value the viewer cannot change (S6 addendum 9): `normal`, `light` or `only light`. Anything
+/// that includes `dark` follows the viewer's theme in the webview renderer. Also the content of
+/// `<meta name=color-scheme>`, which the embedder checks with this same rule.
+pub fn admits_color_scheme(value: &str) -> bool {
+    let words: Vec<String> = value
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    matches!(
+        words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [] | ["normal"] | ["light"] | ["only", "light"] | ["light", "only"]
+    )
+}
+
+fn system_colour(word: &str) -> bool {
+    SYSTEM_COLOURS
+        .iter()
+        .any(|colour| word.eq_ignore_ascii_case(colour))
+}
+
+/// A declaration value that reads the viewer's theme (S6 addendum 9): `light-dark()`, or a system colour outside
+/// a property of names, at any depth.
+fn reads_viewer(input: &mut Parser, names: bool) -> bool {
+    let mut found = false;
+    while let Ok(token) = input.next() {
+        match token.clone() {
+            Token::Ident(word) => found |= !names && system_colour(&word),
+            Token::Function(name) if name.eq_ignore_ascii_case("light-dark") => found = true,
+            Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                found |= input
+                    .parse_nested_block(|block| Ok::<_, ParseError<()>>(reads_viewer(block, names)))
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// A media query list that reads only the stage (S6 addendum 7): the types `all`, `screen` and `print`; the features
@@ -248,12 +371,38 @@ impl<'i> DeclarationParser<'i> for Rules {
     ) -> Parsed<Refusal> {
         // An identifier followed by a colon can also start a nested selector, e.g. a:hover{}.
         // A custom property can contain arbitrary blocks; its tokens are values, never rules.
+        let names = NAME_PROPERTIES.iter().any(|p| name.eq_ignore_ascii_case(p));
+        let mut viewer = false;
+        let mut value = String::new();
+        let mut bang = false;
         while let Ok(token) = input.next() {
-            if matches!(token, Token::CurlyBracketBlock) && !name.starts_with("--") {
-                return Err(ParseError::unexpected_token());
+            match token.clone() {
+                Token::CurlyBracketBlock if !name.starts_with("--") => {
+                    return Err(ParseError::unexpected_token());
+                }
+                Token::Ident(word) if bang && word.eq_ignore_ascii_case("important") => {}
+                Token::Ident(word) => {
+                    viewer |= !names && system_colour(&word);
+                    value.push_str(&word);
+                    value.push(' ');
+                }
+                Token::Function(function) if function.eq_ignore_ascii_case("light-dark") => {
+                    viewer = true
+                }
+                Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                    viewer |= input
+                        .parse_nested_block(|block| {
+                            Ok::<_, ParseError<()>>(reads_viewer(block, names))
+                        })
+                        .unwrap_or(false);
+                    value.push_str("? ");
+                }
+                Token::Delim('!') => bang = true,
+                _ => value.push_str("? "),
             }
         }
-        Ok(stroke(&name))
+        viewer |= name.eq_ignore_ascii_case("color-scheme") && !admits_color_scheme(&value);
+        Ok(stroke(&name).or(viewer.then_some(VIEWER)))
     }
 }
 

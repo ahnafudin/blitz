@@ -1079,9 +1079,12 @@ impl BaseDocument {
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
         #[cfg(feature = "ahcut")]
         if !value.is_empty()
-            && self
+            && (self
                 .admit_script_style(crate::StyleInput::Property, name)
                 .is_err()
+                || self
+                    .admit_script_style(crate::StyleInput::Declarations, &format!("{name}:{value}"))
+                    .is_err())
         {
             return;
         }
