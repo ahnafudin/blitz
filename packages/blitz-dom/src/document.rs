@@ -832,7 +832,7 @@ impl BaseDocument {
             .then_some("FOCUS_API_REFUSED:toggle a class in __seek instead of moving focus")
     }
 
-    #[cfg(feature = "ahcut")]
+    #[cfg(all(feature = "ahcut", feature = "autofocus"))]
     pub(crate) fn refuse_autofocus(&mut self) {
         self.focus_refused = true;
     }

@@ -175,58 +175,144 @@ fn checked_style_ingress_preserves_the_first_refusal_even_after_script_catches_i
     }
 }
 
+const MEDIA_ENVIRONMENT: &str = "CSS_MEDIA_ENVIRONMENT_REFUSED:use width, height, aspect-ratio or orientation: the stage, not the viewer's screen or settings";
+const MEDIA_ATTRIBUTE: &str =
+    "CSS_MEDIA_ATTRIBUTE_REFUSED:use no media attribute, all or screen; put conditions in @media";
+
+/// A media query may read only the stage: the webview renderer answers preferences, the screen and input from the
+/// viewer. Refused at any depth and in an `@import`; the stage features, `print` and the logic stay admitted.
 #[test]
-fn device_media_queries_are_refused_wherever_a_sheet_says_them() {
-    const DEVICE: &str =
-        "CSS_DEVICE_MEDIA_REFUSED:use width, height or aspect-ratio: they follow the stage";
+fn only_stage_media_queries_are_admitted() {
     for (head, write, expected) in [
+        (
+            "<style>@media (prefers-color-scheme: dark){p{color:red}}</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<style>@media (hover: hover){p{color:red}}</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<style>@media (min-resolution: 2dppx){p{color:red}}</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
         (
             "<style>@media (device-width: 100px){p{color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
             "<style>@media screen and (MIN-DEVICE-ASPECT-RATIO: 1/1){p{color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
-            "<style>@supports (display:grid){@layer a{@media (max-device-height:9px){p{color:red}}}}</style>",
+            "<style>@supports (display:grid){@layer a{@media (any-pointer: fine){p{color:red}}}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
             "<style>@media (\\64 evice-width: 1px){p{color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
-            "<style>p{@media (device-height: 1px){color:red}}</style>",
+            "<style>p{@media (color){color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
-            "<style>@import url(a.css) (device-width: 1px);</style>",
+            "<style>@media tv{p{color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
-            "<style media='(device-width: 1px)'>p{color:red}</style>",
+            "<style>@media (unknown-feature){p{color:red}}</style>",
             "",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<style>@media (width: env(safe-area-inset-left)){p{color:red}}</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<style>@import url(a.css) (prefers-reduced-motion: reduce);</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<style>@media (min-width: 100px) and (max-height: 50px), print{p{color:red}} @media screen and (orientation: landscape){p{color:red}} @media not all and (aspect-ratio: 16/9){p{color:red}} @media (400px <= width <= 700px){p{color:red}} @media only screen and (width: calc(100px + 1em)){p{color:red}}</style>",
+            "",
+            None,
+        ),
+        (
+            "<style>@import url(a.css) layer(x) supports(display: grid) screen; .prefers-color-scheme{--x: hover} /* @media (hover) */</style>",
+            "",
+            None,
+        ),
+    ] {
+        let page = format!("<!doctype html><head>{head}</head><p id='el'>text</p>");
+        let mut doc = ScriptDocument::from_html(&page, DocumentConfig::default());
+        doc.execute_scripts();
+        doc.eval(&format!("try{{{write}}}catch(e){{}}"));
+        assert_eq!(
+            doc.inner().script_style_refusal(),
+            expected,
+            "head={head}, write={write}"
+        );
+    }
+}
+
+/// Blitz draws a style sheet whatever its owner's `media` says, so the attribute must be a stage media query list
+/// that means "always" on a screen: absent, empty, `all` or `screen`. On a style element and a style sheet link,
+/// in the markup and when a script sets it.
+#[test]
+fn a_media_attribute_other_than_all_or_screen_is_refused() {
+    for (head, write, expected) in [
+        (
+            "<style media='print'>p{color:red}</style>",
+            "",
+            Some(MEDIA_ATTRIBUTE),
+        ),
+        (
+            "<style media='(min-width: 1px)'>p{color:red}</style>",
+            "",
+            Some(MEDIA_ATTRIBUTE),
+        ),
+        (
+            "<style media='(prefers-color-scheme: dark)'>p{color:red}</style>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
+        ),
+        (
+            "<link rel='stylesheet' href='a.css' media='print'>",
+            "",
+            Some(MEDIA_ATTRIBUTE),
+        ),
+        (
+            "<link rel='stylesheet' href='a.css' media='(device-width: 1px)'>",
+            "",
+            Some(MEDIA_ENVIRONMENT),
         ),
         (
             "",
             "const s=document.createElement('style');s.setAttribute('media','screen and (device-height: 1px)')",
-            Some(DEVICE),
+            Some(MEDIA_ENVIRONMENT),
         ),
-        // The stage features, a class named like one, a value, a comment and a print sheet stay admitted.
+        ("<style media=' Screen '>p{color:red}</style>", "", None),
+        ("<style media='ALL'>p{color:red}</style>", "", None),
+        ("<style media=''>p{color:red}</style>", "", None),
+        ("<style>p{color:red}</style>", "", None),
         (
-            "<style>@media (width: 100px) and (aspect-ratio: 1/1){p{color:red}} .device-width{--x: device-width} /* @media (device-width: 1px) */</style>",
+            "<link rel='stylesheet' href='a.css' media='screen'>",
             "",
             None,
         ),
-        ("<style media='print'>p{color:red}</style>", "", None),
+        ("<link rel='icon' href='a.png' media='print'>", "", None),
     ] {
         let page = format!("<!doctype html><head>{head}</head><p id='el'>text</p>");
         let mut doc = ScriptDocument::from_html(&page, DocumentConfig::default());

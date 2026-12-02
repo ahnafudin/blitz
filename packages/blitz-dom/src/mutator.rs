@@ -1431,6 +1431,15 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
+        #[cfg(feature = "ahcut")]
+        if let Some(media) = node.attr(local_name!("media"))
+            && self
+                .doc
+                .admit_script_style(crate::StyleInput::MediaList, media)
+                .is_err()
+        {
+            return;
+        }
         let Some(url) = self.doc.url.resolve_relative(href) else {
             return;
         };

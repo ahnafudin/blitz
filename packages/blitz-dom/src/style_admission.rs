@@ -9,15 +9,17 @@ use std::sync::OnceLock;
 
 const KEYFRAMES: &str = "CSS_KEYFRAMES_REFUSED:write the animation on the timeline in __seek";
 const TEXT_STROKE: &str = "STYLE_PROPERTY_REFUSED:use filled text or an outlined SVG path";
-const DEVICE_MEDIA: &str =
-    "CSS_DEVICE_MEDIA_REFUSED:use width, height or aspect-ratio: they follow the stage";
+const MEDIA_ENVIRONMENT: &str = "CSS_MEDIA_ENVIRONMENT_REFUSED:use width, height, aspect-ratio or orientation: the stage, not the viewer's screen or settings";
+const MEDIA_ATTRIBUTE: &str =
+    "CSS_MEDIA_ATTRIBUTE_REFUSED:use no media attribute, all or screen; put conditions in @media";
 
 #[derive(Clone, Copy)]
 pub enum StyleInput {
     Sheet,
     Declarations,
     Property,
-    /// The `media` attribute of a style or link element.
+    /// The `media` attribute of a style element or a style sheet link: a stage media query list, and, because
+    /// Blitz draws the sheet whatever the attribute says, one that means "always" on a screen.
     MediaList,
 }
 
@@ -50,7 +52,19 @@ impl StyleAdmission {
                 .flatten()
                 .next(),
             StyleInput::Declarations => body(&mut Parser::new(text)),
-            StyleInput::MediaList => reads_device(&mut Parser::new(text)).then_some(DEVICE_MEDIA),
+            StyleInput::MediaList => {
+                let media = text.trim_ascii();
+                if !stage_media(&mut Parser::new(media), true) {
+                    Some(MEDIA_ENVIRONMENT)
+                } else if media.is_empty()
+                    || media.eq_ignore_ascii_case("all")
+                    || media.eq_ignore_ascii_case("screen")
+                {
+                    None
+                } else {
+                    Some(MEDIA_ATTRIBUTE)
+                }
+            }
         };
         match refusal {
             Some(reason) => Err(*self.0.get_or_init(|| reason)),
@@ -84,38 +98,73 @@ fn stroke(name: &str) -> Option<&'static str> {
     .then_some(TEXT_STROKE)
 }
 
-/// A media query that reads the screen, not the stage: `device-width`, `device-height` or `device-aspect-ratio`,
-/// with or without `min-`/`max-`, at any depth. The webview renderer answers them from the monitor.
-fn reads_device(input: &mut Parser) -> bool {
-    let mut found = false;
+/// A media query list that reads only the stage (S6 addendum 7): the types `all`, `screen` and `print`; the features
+/// `width`, `height`, `aspect-ratio` and `orientation` with their `min-`/`max-` forms and ranges; and `not`, `only`,
+/// `and`, `or` and commas. Anything else (preferences, the screen, input, unknown features) follows the viewer in
+/// the webview renderer.
+fn stage_media(input: &mut Parser, top: bool) -> bool {
     while let Ok(token) = input.next() {
-        match token.clone() {
+        let admitted = match token.clone() {
             Token::Ident(name) => {
                 let name = name.to_ascii_lowercase();
-                let name = name
-                    .strip_prefix("min-")
-                    .or_else(|| name.strip_prefix("max-"))
-                    .unwrap_or(&name);
-                found |= matches!(
-                    name,
-                    "device-width" | "device-height" | "device-aspect-ratio"
-                );
+                matches!(name.as_str(), "not" | "and" | "or")
+                    || if top {
+                        matches!(name.as_str(), "all" | "screen" | "print" | "only")
+                    } else {
+                        stage_feature(&name) || matches!(name.as_str(), "portrait" | "landscape")
+                    }
             }
-            Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => {
-                found |= input
-                    .parse_nested_block(|block| Ok::<_, ParseError<()>>(reads_device(block)))
-                    .unwrap_or(false);
-            }
-            _ => {}
+            Token::Comma => top,
+            Token::ParenthesisBlock => input
+                .parse_nested_block(|block| Ok::<_, ParseError<()>>(stage_media(block, false)))
+                .unwrap_or(false),
+            Token::Function(name) if !top && name.eq_ignore_ascii_case("calc") => input
+                .parse_nested_block(|block| Ok::<_, ParseError<()>>(stage_media(block, false)))
+                .unwrap_or(false),
+            Token::Colon
+            | Token::Delim(_)
+            | Token::Number { .. }
+            | Token::Dimension { .. }
+            | Token::Percentage { .. } => !top,
+            _ => false,
+        };
+        if !admitted {
+            return false;
         }
     }
-    found
+    true
+}
+
+fn stage_feature(name: &str) -> bool {
+    let name = name
+        .strip_prefix("min-")
+        .or_else(|| name.strip_prefix("max-"))
+        .unwrap_or(name);
+    matches!(name, "width" | "height" | "aspect-ratio" | "orientation")
+}
+
+/// An `@import` prelude: the URL, then an optional `layer` and `supports()`, then a media query list.
+fn import_reads_stage(input: &mut Parser) -> bool {
+    let _ = input.next();
+    loop {
+        let state = input.state();
+        match input.next().cloned() {
+            Ok(Token::Ident(name)) if name.eq_ignore_ascii_case("layer") => {}
+            Ok(Token::Function(name))
+                if name.eq_ignore_ascii_case("layer") || name.eq_ignore_ascii_case("supports") => {}
+            _ => {
+                input.reset(&state);
+                break;
+            }
+        }
+    }
+    stage_media(input, true)
 }
 
 #[derive(Clone, Copy)]
 enum Prelude {
     Keyframes,
-    Device,
+    Environment,
     Other,
 }
 
@@ -143,10 +192,10 @@ impl<'i> AtRuleParser<'i> for Rules {
             || name.eq_ignore_ascii_case("-webkit-keyframes")
         {
             Prelude::Keyframes
-        } else if (name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("import"))
-            && reads_device(input)
+        } else if (name.eq_ignore_ascii_case("media") && !stage_media(input, true))
+            || (name.eq_ignore_ascii_case("import") && !import_reads_stage(input))
         {
-            Prelude::Device
+            Prelude::Environment
         } else {
             Prelude::Other
         };
@@ -161,15 +210,15 @@ impl<'i> AtRuleParser<'i> for Rules {
     ) -> Parsed<Refusal> {
         let result = match prelude {
             Prelude::Keyframes => Some(KEYFRAMES),
-            Prelude::Device => Some(DEVICE_MEDIA),
+            Prelude::Environment => Some(MEDIA_ENVIRONMENT),
             Prelude::Other => body(input),
         };
         skip(input);
         Ok(result)
     }
-    /// A statement such as `@import url(a.css) (device-width: 1px);`.
+    /// A statement such as `@import url(a.css) (prefers-color-scheme: dark);`.
     fn rule_without_block(&mut self, prelude: Prelude, _: &ParserState) -> Result<Refusal, ()> {
-        Ok(matches!(prelude, Prelude::Device).then_some(DEVICE_MEDIA))
+        Ok(matches!(prelude, Prelude::Environment).then_some(MEDIA_ENVIRONMENT))
     }
 }
 
