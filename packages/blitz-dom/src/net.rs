@@ -845,6 +845,10 @@ mod tests {
             net_provider: net.clone(),
             shell_provider: Arc::new(blitz_traits::shell::DummyShellProvider),
             abort_signal: None,
+            // A default font state is active, so only the unparsable URL refuses.
+            font_loads: Default::default(),
+            font_stylesheets: Arc::new(crate::FontStylesheetState::new(Default::default())),
+            owner: None,
             import_depth: 0,
         };
         let lock = SharedRwLock::new();
