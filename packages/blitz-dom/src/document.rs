@@ -354,6 +354,9 @@ pub struct BaseDocument {
     /// Events which have been generated but not yet dispatched. Drained by the
     /// [`EventDriver`](crate::EventDriver).
     pub(crate) pending_events: EventQueue,
+    /// With `ahcut`: a mounted element asked for autofocus, which the document refused.
+    #[cfg(feature = "ahcut")]
+    focus_refused: bool,
     /// Nodes being observed for layout size changes, refcounted per node.
     pub(crate) resize_observers: HashMap<NodeId, ResizeObserverEntry>,
     /// The trackpad scroll gesture under way, locked to its main axis
@@ -632,6 +635,8 @@ impl BaseDocument {
             scrollbar_activity: HashMap::new(),
             scroll_animation: ScrollAnimationState::None,
             pending_events: EventQueue::default(),
+            #[cfg(feature = "ahcut")]
+            focus_refused: false,
             resize_observers: HashMap::new(),
             wheel_gesture: WheelGesture::default(),
             text_selection: TextSelection::default(),
@@ -811,6 +816,25 @@ impl BaseDocument {
     pub fn get_focussed_node_id(&self) -> Option<NodeId> {
         self.focus_node_id
             .or(self.try_root_element().map(|el| el.id))
+    }
+
+    /// With `ahcut`: the focused node itself, `None` when nothing holds focus (unlike
+    /// [`Self::get_focussed_node_id`], which falls back to the root element).
+    #[cfg(feature = "ahcut")]
+    pub fn focus_node(&self) -> Option<NodeId> {
+        self.focus_node_id
+    }
+
+    /// With `ahcut`: the refusal kept when a mounted element asked for autofocus.
+    #[cfg(feature = "ahcut")]
+    pub fn focus_refusal(&self) -> Option<&'static str> {
+        self.focus_refused
+            .then_some("FOCUS_API_REFUSED:toggle a class in __seek instead of moving focus")
+    }
+
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn refuse_autofocus(&mut self) {
+        self.focus_refused = true;
     }
 
     pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
@@ -1535,6 +1559,10 @@ impl BaseDocument {
         #[cfg(feature = "ahcut")]
         if origin == Origin::Author {
             let _ = self.admit_script_style(crate::StyleInput::Sheet, css.as_ref());
+            // Blitz applies the sheet whatever its owner's `media` says; one that reads the screen is refused.
+            if let Some(media) = owner.and_then(|id| self.nodes[id].attr(local_name!("media"))) {
+                let _ = self.admit_script_style(crate::StyleInput::MediaList, media);
+            }
         }
         let data = Stylesheet::from_str(
             css.as_ref(),

@@ -1,5 +1,5 @@
 //! With `ahcut`: CSSOM View's `offsetParent` for an absolute box, the moves that frozen style sheets admit
-//! and refuse, and the `src` property as the `src` attribute.
+//! and refuse, the `src` property as the `src` attribute, and the device-* media and autofocus refusals.
 #![cfg(feature = "ahcut")]
 
 use blitz_dom::{Document, DocumentConfig};
@@ -173,6 +173,109 @@ fn checked_style_ingress_preserves_the_first_refusal_even_after_script_catches_i
             "sheet={sheet}, inline={inline}, write={write}"
         );
     }
+}
+
+#[test]
+fn device_media_queries_are_refused_wherever_a_sheet_says_them() {
+    const DEVICE: &str =
+        "CSS_DEVICE_MEDIA_REFUSED:use width, height or aspect-ratio: they follow the stage";
+    for (head, write, expected) in [
+        (
+            "<style>@media (device-width: 100px){p{color:red}}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style>@media screen and (MIN-DEVICE-ASPECT-RATIO: 1/1){p{color:red}}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style>@supports (display:grid){@layer a{@media (max-device-height:9px){p{color:red}}}}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style>@media (\\64 evice-width: 1px){p{color:red}}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style>p{@media (device-height: 1px){color:red}}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style>@import url(a.css) (device-width: 1px);</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "<style media='(device-width: 1px)'>p{color:red}</style>",
+            "",
+            Some(DEVICE),
+        ),
+        (
+            "",
+            "const s=document.createElement('style');s.setAttribute('media','screen and (device-height: 1px)')",
+            Some(DEVICE),
+        ),
+        // The stage features, a class named like one, a value, a comment and a print sheet stay admitted.
+        (
+            "<style>@media (width: 100px) and (aspect-ratio: 1/1){p{color:red}} .device-width{--x: device-width} /* @media (device-width: 1px) */</style>",
+            "",
+            None,
+        ),
+        ("<style media='print'>p{color:red}</style>", "", None),
+    ] {
+        let page = format!("<!doctype html><head>{head}</head><p id='el'>text</p>");
+        let mut doc = ScriptDocument::from_html(&page, DocumentConfig::default());
+        doc.execute_scripts();
+        doc.eval(&format!("try{{{write}}}catch(e){{}}"));
+        assert_eq!(
+            doc.inner().script_style_refusal(),
+            expected,
+            "head={head}, write={write}"
+        );
+    }
+}
+
+/// A browser focuses an `autofocus` element when it is mounted. A frame must not depend on focus, so the document
+/// keeps the refusal instead, focuses nothing and queues no event: a focus handler that would remove its element and
+/// leave a mark never runs.
+#[test]
+fn an_autofocus_element_is_refused_and_never_focused() {
+    const FOCUS: &str = "FOCUS_API_REFUSED:toggle a class in __seek instead of moving focus";
+    let mut parsed = ScriptDocument::from_html(
+        "<!doctype html><body><div id='a' tabindex='0' autofocus></div></body>",
+        DocumentConfig::default(),
+    );
+    parsed.execute_scripts();
+    let _ = parsed.poll(None);
+    assert_eq!(parsed.inner().focus_refusal(), Some(FOCUS));
+    assert_eq!(parsed.inner().focus_node(), None);
+
+    let mut inserted = ScriptDocument::from_html(
+        "<!doctype html><body><div id='host'></div></body>",
+        DocumentConfig::default(),
+    );
+    inserted.execute_scripts();
+    assert_eq!(inserted.inner().focus_refusal(), None);
+    inserted.eval(
+        "const el = document.createElement('div'); el.setAttribute('tabindex', '0'); el.setAttribute('autofocus', '');
+         el.addEventListener('focus', () => { globalThis.mark = 1; el.remove(); });
+         document.getElementById('host').appendChild(el);",
+    );
+    let _ = inserted.poll(None);
+    assert_eq!(inserted.inner().focus_refusal(), Some(FOCUS));
+    assert_eq!(inserted.inner().focus_node(), None);
+    assert_eq!(
+        observe(
+            &mut inserted,
+            "[globalThis.mark === undefined, document.getElementById('host').children.length]"
+        ),
+        "[true,1]"
+    );
 }
 
 fn document() -> ScriptDocument {

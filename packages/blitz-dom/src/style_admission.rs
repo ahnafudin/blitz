@@ -9,12 +9,16 @@ use std::sync::OnceLock;
 
 const KEYFRAMES: &str = "CSS_KEYFRAMES_REFUSED:write the animation on the timeline in __seek";
 const TEXT_STROKE: &str = "STYLE_PROPERTY_REFUSED:use filled text or an outlined SVG path";
+const DEVICE_MEDIA: &str =
+    "CSS_DEVICE_MEDIA_REFUSED:use width, height or aspect-ratio: they follow the stage";
 
 #[derive(Clone, Copy)]
 pub enum StyleInput {
     Sheet,
     Declarations,
     Property,
+    /// The `media` attribute of a style or link element.
+    MediaList,
 }
 
 #[derive(Default)]
@@ -46,6 +50,7 @@ impl StyleAdmission {
                 .flatten()
                 .next(),
             StyleInput::Declarations => body(&mut Parser::new(text)),
+            StyleInput::MediaList => reads_device(&mut Parser::new(text)).then_some(DEVICE_MEDIA),
         };
         match refusal {
             Some(reason) => Err(*self.0.get_or_init(|| reason)),
@@ -79,6 +84,41 @@ fn stroke(name: &str) -> Option<&'static str> {
     .then_some(TEXT_STROKE)
 }
 
+/// A media query that reads the screen, not the stage: `device-width`, `device-height` or `device-aspect-ratio`,
+/// with or without `min-`/`max-`, at any depth. The webview renderer answers them from the monitor.
+fn reads_device(input: &mut Parser) -> bool {
+    let mut found = false;
+    while let Ok(token) = input.next() {
+        match token.clone() {
+            Token::Ident(name) => {
+                let name = name.to_ascii_lowercase();
+                let name = name
+                    .strip_prefix("min-")
+                    .or_else(|| name.strip_prefix("max-"))
+                    .unwrap_or(&name);
+                found |= matches!(
+                    name,
+                    "device-width" | "device-height" | "device-aspect-ratio"
+                );
+            }
+            Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                found |= input
+                    .parse_nested_block(|block| Ok::<_, ParseError<()>>(reads_device(block)))
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+#[derive(Clone, Copy)]
+enum Prelude {
+    Keyframes,
+    Device,
+    Other,
+}
+
 struct Rules;
 type Refusal = Option<&'static str>;
 type Parsed<T> = Result<T, ParseError<()>>;
@@ -95,29 +135,41 @@ fn skip(input: &mut Parser) {
 }
 
 impl<'i> AtRuleParser<'i> for Rules {
-    type Prelude = bool;
+    type Prelude = Prelude;
     type AtRule = Refusal;
     type Error = ();
-    fn parse_prelude(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>) -> Parsed<bool> {
+    fn parse_prelude(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>) -> Parsed<Prelude> {
+        let prelude = if name.eq_ignore_ascii_case("keyframes")
+            || name.eq_ignore_ascii_case("-webkit-keyframes")
+        {
+            Prelude::Keyframes
+        } else if (name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("import"))
+            && reads_device(input)
+        {
+            Prelude::Device
+        } else {
+            Prelude::Other
+        };
         skip(input);
-        Ok(
-            name.eq_ignore_ascii_case("keyframes")
-                || name.eq_ignore_ascii_case("-webkit-keyframes"),
-        )
+        Ok(prelude)
     }
     fn parse_block(
         &mut self,
-        keyframes: bool,
+        prelude: Prelude,
         _: &ParserState,
         input: &mut Parser<'i>,
     ) -> Parsed<Refusal> {
-        let result = if keyframes {
-            Some(KEYFRAMES)
-        } else {
-            body(input)
+        let result = match prelude {
+            Prelude::Keyframes => Some(KEYFRAMES),
+            Prelude::Device => Some(DEVICE_MEDIA),
+            Prelude::Other => body(input),
         };
         skip(input);
         Ok(result)
+    }
+    /// A statement such as `@import url(a.css) (device-width: 1px);`.
+    fn rule_without_block(&mut self, prelude: Prelude, _: &ParserState) -> Result<Refusal, ()> {
+        Ok(matches!(prelude, Prelude::Device).then_some(DEVICE_MEDIA))
     }
 }
 

@@ -321,6 +321,19 @@ impl DocumentMutator<'_> {
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
         #[cfg(feature = "ahcut")]
+        if name.local == local_name!("media")
+            && name.ns == ns!()
+            && self.doc.nodes[node_id].element_data().is_some_and(|e| {
+                e.name.local == local_name!("style") || e.name.local == local_name!("link")
+            })
+            && self
+                .doc
+                .admit_script_style(crate::StyleInput::MediaList, value)
+                .is_err()
+        {
+            return;
+        }
+        #[cfg(feature = "ahcut")]
         if name.local == local_name!("style")
             && name.ns == ns!()
             && self
@@ -1183,6 +1196,11 @@ impl<'doc> DocumentMutator<'doc> {
         #[cfg(feature = "autofocus")]
         if let Some(node_id) = self.node_to_autofocus.take() {
             if self.doc.get_node(node_id).is_some() {
+                // With `ahcut` a frame must not depend on focus. A browser would focus this element, so the
+                // document keeps a refusal instead of skipping it, and no focus event is queued.
+                #[cfg(feature = "ahcut")]
+                self.doc.refuse_autofocus();
+                #[cfg(not(feature = "ahcut"))]
                 self.doc.set_focus_to(node_id);
             }
         }
