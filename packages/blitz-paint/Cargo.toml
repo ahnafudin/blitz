@@ -20,6 +20,8 @@ apple-font-embolden = []
 # drag/hover interaction in blitz-dom (off by default while the feature
 # matures).
 scrollbars = ["blitz-dom/scrollbars"]
+# Opt-in checked painting (`try_paint_scene`): URL filters resolved to SVG Gaussian chains, refusals as errors.
+ahcut = ["svg", "blitz-dom/ahcut", "anyrender/ahcut"]
 
 [dependencies]
 # Blitz dependencies
@@ -45,3 +47,8 @@ kurbo = { workspace = true }
 bytemuck = { workspace = true }
 smallvec = { workspace = true }
 tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+blitz-dom = { workspace = true, features = ["woff"] }
+blitz-html = { workspace = true }
+image = { workspace = true, features = ["png"] }

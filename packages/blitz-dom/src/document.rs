@@ -303,6 +303,10 @@ pub struct BaseDocument {
     // Parley contexts
     /// A Parley font context
     pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
+    pub(crate) font_loads: crate::FontFaceLoads,
+    pub(crate) font_stylesheets: Arc<crate::FontStylesheetState>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) retired_font_loads: HashSet<usize>,
     #[cfg(feature = "parallel-construct")]
     /// Thread-and-document-local copies to the font context
     pub(crate) thread_font_contexts: ThreadLocal<RefCell<Box<FontContext>>>,
@@ -372,6 +376,9 @@ pub struct BaseDocument {
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) filter_author_sources:
+        HashMap<NodeId, crate::filter_stylesheets::EmbeddedFilterSheet>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
     /// added, replaced or removed), so that CSSOM wrappers can detect that
     /// their cached rule data is stale.
@@ -404,6 +411,16 @@ pub struct BaseDocument {
     /// Value is a list of (node_id, image_type) pairs waiting for the image.
     pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
 
+    /// Image waiters use the requested URL, including when the response was redirected.
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_requests: HashMap<usize, String>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_selection_token: u64,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_completions: std::collections::VecDeque<(NodeId, u64)>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) image_facts_nodes: HashSet<NodeId>,
+
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
     /// the style traversal and by pseudo-element box construction).
@@ -416,6 +433,8 @@ pub struct BaseDocument {
     // Service providers
     /// Network provider. Can be used to fetch assets.
     pub net_provider: Arc<dyn NetProvider>,
+    #[cfg(feature = "ahcut")]
+    pub(crate) svg_image_budget: Option<crate::SvgImageBudget>,
     /// Navigation provider. Can be used to navigate to a new page (bubbles up the event
     /// on e.g. clicking a Link)
     pub navigation_provider: Arc<dyn NavigationProvider>,
@@ -524,6 +543,7 @@ impl BaseDocument {
 
         let (tx, rx) = channel();
 
+        let font_loads: crate::FontFaceLoads = Default::default();
         let mut doc = Self {
             id,
             tx,
@@ -546,8 +566,14 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
+            #[cfg(feature = "ahcut")]
+            filter_author_sources: HashMap::new(),
             stylesheet_generation: 0,
             font_ctx,
+            font_stylesheets: Arc::new(crate::FontStylesheetState::new(font_loads.clone())),
+            font_loads,
+            #[cfg(feature = "ahcut")]
+            retired_font_loads: HashSet::new(),
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
@@ -575,10 +601,20 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            #[cfg(feature = "ahcut")]
+            image_requests: HashMap::new(),
+            #[cfg(feature = "ahcut")]
+            image_selection_token: 0,
+            #[cfg(feature = "ahcut")]
+            image_completions: Default::default(),
+            #[cfg(feature = "ahcut")]
+            image_facts_nodes: HashSet::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
             net_provider,
+            #[cfg(feature = "ahcut")]
+            svg_image_budget: config.svg_image_budget,
             navigation_provider,
             shell_provider,
             html_parser_provider,
@@ -716,17 +752,35 @@ impl BaseDocument {
         tracing::info!("Fetching image {url}");
         self.pending_images
             .insert(url.as_str().to_string(), vec![waiting]);
-        self.net_provider.fetch(
+        let image = ImageHandler::new(image_type);
+        #[cfg(feature = "ahcut")]
+        let image = image.with_svg_budget(self.svg_image_budget.clone());
+        let handler = Box::new(ResourceHandler::new(
+            self.tx.clone(),
             self.id(),
-            self.build_request(url),
-            ResourceHandler::boxed(
-                self.tx.clone(),
-                self.id(),
-                None, // Don't pass node_id, we'll handle it via pending_images
-                self.shell_provider.clone(),
-                ImageHandler::new(image_type),
-            ),
-        );
+            None,
+            self.shell_provider.clone(),
+            image,
+        ));
+        #[cfg(feature = "ahcut")]
+        {
+            self.image_requests
+                .insert(handler.request_id(), url.to_string());
+            let result = match self.net_provider.image_facts(self.id(), &url) {
+                Ok(Some(facts)) if facts.width == 0 || facts.height == 0 => Some(Err(
+                    "IMAGE_REFUSED:use an image with positive intrinsic width and height".into(),
+                )),
+                Ok(Some(facts)) => Some(Ok(Resource::ImageFacts(image_type, facts))),
+                Err(error) => Some(Err(error)),
+                Ok(None) => None,
+            };
+            if let Some(result) = result {
+                handler.respond(url.into(), result);
+                return;
+            }
+        }
+        self.net_provider
+            .fetch(self.id(), self.build_request(url), handler);
     }
 
     pub fn favicon_url(&self) -> Option<String> {
@@ -999,6 +1053,14 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+        #[cfg(feature = "ahcut")]
+        if !value.is_empty()
+            && self
+                .admit_script_style(crate::StyleInput::Property, name)
+                .is_err()
+        {
+            return;
+        }
         let node = &mut self.nodes[node_id];
         let did_change = node.element_data_mut().unwrap().set_style_property(
             name,
@@ -1372,6 +1434,9 @@ impl BaseDocument {
     }
 
     pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
+        if self.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
         for &node_id in self.nodes_to_stylesheet.keys() {
             let node = &self.nodes[node_id];
             let Some(element) = node.element_data() else {
@@ -1397,6 +1462,12 @@ impl BaseDocument {
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
                                     abort_signal: self.abort_signal.clone(),
+                                    font_loads: self.font_loads.clone(),
+                                    #[cfg(feature = "ahcut")]
+                                    _pending: self
+                                        .font_stylesheets
+                                        .pending(self.shell_provider.clone()),
+                                    font_stylesheets: self.font_stylesheets.clone(),
                                 },
                             ),
                         );
@@ -1407,10 +1478,15 @@ impl BaseDocument {
     }
 
     pub fn process_style_element(&mut self, target_id: NodeId) {
+        if self.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
         let css = self.nodes[target_id].text_content();
-        let sheet = self.make_stylesheet(&css, Origin::Author);
+        let sheet = self.make_stylesheet_with_owner(&css, Origin::Author, Some(target_id));
+        #[cfg(feature = "ahcut")]
+        self.remember_embedded_filter_sheet(target_id, &sheet, &css);
         self.add_stylesheet_for_node(sheet, target_id);
     }
 
@@ -1447,6 +1523,19 @@ impl BaseDocument {
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        self.make_stylesheet_with_owner(css, origin, None)
+    }
+
+    fn make_stylesheet_with_owner(
+        &self,
+        css: impl AsRef<str>,
+        origin: Origin,
+        owner: Option<NodeId>,
+    ) -> DocumentStyleSheet {
+        #[cfg(feature = "ahcut")]
+        if origin == Origin::Author {
+            let _ = self.admit_script_style(crate::StyleInput::Sheet, css.as_ref());
+        }
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
@@ -1459,6 +1548,9 @@ impl BaseDocument {
                 net_provider: self.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.abort_signal.clone(),
+                font_loads: self.font_loads.clone(),
+                font_stylesheets: self.font_stylesheets.clone(),
+                owner,
                 import_depth: 0,
             }),
             None,
@@ -1470,16 +1562,38 @@ impl BaseDocument {
     }
 
     pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
+        if self.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
         let raw_styles = self.nodes[node_id].text_content();
-        let sheet = self.make_stylesheet(raw_styles, Origin::Author);
+        let sheet = self.make_stylesheet_with_owner(&raw_styles, Origin::Author, Some(node_id));
+        #[cfg(feature = "ahcut")]
+        self.remember_embedded_filter_sheet(node_id, &sheet, &raw_styles);
         self.add_stylesheet_for_node(sheet, node_id);
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
+        if self.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
+        self.apply_initial_stylesheet_for_node(stylesheet, node_id);
+    }
+
+    fn apply_initial_stylesheet_for_node(
+        &mut self,
+        stylesheet: DocumentStyleSheet,
+        node_id: NodeId,
+    ) {
+        if self.nodes_to_stylesheet.contains_key(&node_id)
+            && self.refuse_frozen_font_stylesheet_mutation()
+        {
+            return;
+        }
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
 
         if let Some(old) = old {
+            self.retire_font_faces_for_node(node_id);
             self.stylist.remove_stylesheet(old, &self.guard.read())
         }
 
@@ -1493,6 +1607,7 @@ impl BaseDocument {
             &self.shell_provider,
             &self.guard.read(),
             self.abort_signal.as_ref(),
+            &self.font_loads,
         );
 
         // Store data on element
@@ -1544,13 +1659,33 @@ impl BaseDocument {
     }
 
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
+        if !self.font_stylesheets_valid() {
+            return;
+        }
         self.pending_critical_resources.remove(&res.request_id);
+        #[cfg(feature = "ahcut")]
+        if self.retired_font_loads.remove(&res.request_id) {
+            return;
+        }
 
+        #[cfg(feature = "ahcut")]
+        let requested_image = self.image_requests.remove(&res.request_id);
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
-                if let Some(url) = res.resolved_url.as_ref() {
+                if let Some(face) = self.font_loads.lock().unwrap().get_mut(&res.request_id) {
+                    face.status = crate::FontFaceLoadStatus::Error;
+                }
+                #[cfg(feature = "ahcut")]
+                let failed_image = requested_image.as_ref();
+                #[cfg(not(feature = "ahcut"))]
+                let failed_image = res.resolved_url.as_ref();
+                if let Some(url) = failed_image {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    #[cfg(feature = "ahcut")]
+                    for &(id, kind) in &waiting_nodes {
+                        self.fail_image_waiter(id, kind, url, &err);
+                    }
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
@@ -1570,10 +1705,16 @@ impl BaseDocument {
             }
         };
 
+        #[cfg(feature = "ahcut")]
+        let image_url = requested_image.as_ref().or(res.resolved_url.as_ref());
+        #[cfg(not(feature = "ahcut"))]
+        let image_url = res.resolved_url.as_ref();
         match resource {
+            #[cfg(feature = "ahcut")]
+            Resource::DeferredStylesheet(parse) => parse.run(),
             Resource::Css(css) => {
                 let node_id = res.node_id.unwrap();
-                self.add_stylesheet_for_node(css, node_id);
+                self.apply_initial_stylesheet_for_node(css, node_id);
             }
             Resource::ImportedCss(import_rule, sheet) => {
                 let mut guard = self.guard.write();
@@ -1583,11 +1724,17 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
+            #[cfg(feature = "ahcut")]
+            Resource::ImageFacts(_, facts) => {
+                if let Some(url) = image_url {
+                    self.apply_loaded_image(url, ImageData::Facts(facts));
+                }
+            }
             Resource::Image(_kind, width, height, image_data) => {
                 // Create the ImageData and cache it
                 let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
 
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = image_url else {
                     return;
                 };
 
@@ -1595,14 +1742,21 @@ impl BaseDocument {
             }
             #[cfg(feature = "svg")]
             Resource::Svg(_kind, svg) => {
-                // Create the ImageData and cache it
-                let image = ImageData::Svg(svg);
-
-                let Some(url) = res.resolved_url.as_ref() else {
+                let Some(url) = image_url else {
                     return;
                 };
+                // The row rides with the cached data to every element, background and mask that paints it.
+                #[cfg(feature = "ahcut")]
+                let svg = {
+                    let mut svg = svg;
+                    svg.source = Url::parse(url)
+                        .ok()
+                        .and_then(|parsed| self.net_provider.image_source(self.id(), &parsed));
+                    svg
+                };
 
-                self.apply_loaded_image(url, image);
+                // Create the ImageData and cache it
+                self.apply_loaded_image(url, ImageData::Svg(svg));
             }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
@@ -1629,9 +1783,16 @@ impl BaseDocument {
 
                 // TODO: Investigate eliminating double-box
                 let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                global_font_ctx
+                let registered = global_font_ctx
                     .collection
                     .register_fonts(font.clone(), Some(info_override));
+                if let Some(face) = self.font_loads.lock().unwrap().get_mut(&res.request_id) {
+                    face.status = if registered.is_empty() {
+                        crate::FontFaceLoadStatus::Error
+                    } else {
+                        crate::FontFaceLoadStatus::Registered
+                    };
+                }
 
                 #[cfg(feature = "parallel-construct")]
                 {
@@ -1673,6 +1834,16 @@ impl BaseDocument {
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {
+            #[cfg(feature = "ahcut")]
+            if image_type == ImageType::Image
+                && !self.complete_image_selection(
+                    node_id,
+                    Some(url),
+                    crate::ImageSelectionStatus::Loaded,
+                )
+            {
+                continue;
+            }
             let Some(node) = self.get_node_mut(node_id) else {
                 continue;
             };
@@ -1700,10 +1871,18 @@ impl BaseDocument {
                         images.get_mut(idx)
                     });
                     if let Some(Some(layer_image)) = layer_image {
+                        #[cfg(feature = "ahcut")]
+                        if layer_image.url.as_str() != url {
+                            continue;
+                        }
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
                 }
+            }
+            #[cfg(feature = "ahcut")]
+            if matches!(image, ImageData::Facts(_)) {
+                self.image_facts_nodes.insert(node_id);
             }
         }
     }

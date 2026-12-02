@@ -295,6 +295,8 @@ fn append_child(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     let child_id = arg_node_id(args, 0)?;
     // Inserting a DocumentFragment moves its children
     let node_ids = insertable_node_ids(&ctx, child_id);
+    #[cfg(feature = "ahcut")]
+    super::script_insertion::check(&ctx.doc.borrow(), &node_ids, context)?;
 
     let mut doc = ctx.doc.borrow_mut();
     let mut mutr = doc.mutate();
@@ -328,6 +330,8 @@ fn insert_before(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 
     // Inserting a DocumentFragment moves its children
     let node_ids = insertable_node_ids(&ctx, new_id);
+    #[cfg(feature = "ahcut")]
+    super::script_insertion::check(&ctx.doc.borrow(), &node_ids, context)?;
 
     let mut doc = ctx.doc.borrow_mut();
     let mut mutr = doc.mutate();
@@ -384,6 +388,8 @@ fn replace_child(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     if new_id != old_id {
         // Inserting a DocumentFragment moves its children
         let node_ids = insertable_node_ids(&ctx, new_id);
+        #[cfg(feature = "ahcut")]
+        super::script_insertion::check(&ctx.doc.borrow(), &node_ids, context)?;
 
         let mut doc = ctx.doc.borrow_mut();
         let mut mutr = doc.mutate();
@@ -420,7 +426,10 @@ pub(crate) fn is_fragment(doc: &blitz_dom::BaseDocument, node_id: NodeId) -> boo
 /// steps: DocumentFragments are expanded into (and their children detached
 /// from) their children; other nodes insert as themselves.
 fn insertable_node_ids(ctx: &crate::state::DomCtx, node_id: NodeId) -> Vec<NodeId> {
+    #[cfg(not(feature = "ahcut"))]
     let mut doc = ctx.doc.borrow_mut();
+    #[cfg(feature = "ahcut")]
+    let doc = ctx.doc.borrow();
     if !is_fragment(&doc, node_id) {
         return vec![node_id];
     }
@@ -428,9 +437,12 @@ fn insertable_node_ids(ctx: &crate::state::DomCtx, node_id: NodeId) -> Vec<NodeI
         .get_node(node_id)
         .map(|node| node.children.to_vec())
         .unwrap_or_default();
-    let mut mutr = doc.mutate();
-    for child_id in &child_ids {
-        mutr.remove_node(*child_id);
+    #[cfg(not(feature = "ahcut"))]
+    {
+        let mut mutr = doc.mutate();
+        for child_id in &child_ids {
+            mutr.remove_node(*child_id);
+        }
     }
     child_ids
 }
@@ -447,16 +459,31 @@ fn arg_node_ids(
     ctx: &crate::state::DomCtx,
     args: &[JsValue],
     context: &mut Context,
+    _sibling_anchor: Option<NodeId>,
 ) -> JsResult<Vec<NodeId>> {
     let mut node_ids = Vec::with_capacity(args.len());
     for arg in args {
         match node_id_of_value(arg) {
+            #[cfg(feature = "ahcut")]
+            Some(node_id) => node_ids.push(node_id),
+            #[cfg(not(feature = "ahcut"))]
             Some(node_id) => node_ids.extend(insertable_node_ids(ctx, node_id)),
             None => {
                 let text = to_rust_string(arg, context)?;
                 node_ids.push(ctx.doc.borrow_mut().mutate().create_text_node(&text));
             }
         };
+    }
+    #[cfg(feature = "ahcut")]
+    {
+        let doc = ctx.doc.borrow();
+        node_ids = super::script_insertion::argument_roots(&doc, node_ids);
+        // before/after/replaceWith do nothing if their receiver has no parent.
+        if _sibling_anchor
+            .is_none_or(|id| doc.get_node(id).is_some_and(|node| node.parent.is_some()))
+        {
+            super::script_insertion::check(&doc, &node_ids, context)?;
+        }
     }
     Ok(node_ids)
 }
@@ -474,7 +501,7 @@ fn detach_all(mutr: &mut blitz_dom::DocumentMutator<'_>, node_ids: &[NodeId]) {
 pub(crate) fn append(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let parent_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, None)?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().append_children(parent_id, &node_ids);
     Ok(JsValue::undefined())
@@ -487,7 +514,7 @@ pub(crate) fn prepend(
 ) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let parent_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, None)?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().prepend_nodes(parent_id, &node_ids);
     Ok(JsValue::undefined())
@@ -500,7 +527,7 @@ pub(crate) fn replace_children(
 ) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let parent_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, None)?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().replace_children(parent_id, &node_ids);
     Ok(JsValue::undefined())
@@ -509,7 +536,7 @@ pub(crate) fn replace_children(
 fn before(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let anchor_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, Some(anchor_id))?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().before_node(anchor_id, &node_ids);
     Ok(JsValue::undefined())
@@ -518,7 +545,7 @@ fn before(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
 fn after(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let anchor_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, Some(anchor_id))?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().after_node(anchor_id, &node_ids);
     Ok(JsValue::undefined())
@@ -527,7 +554,7 @@ fn after(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<Js
 fn replace_with(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let ctx = dom_ctx(context)?;
     let anchor_id = this_node_id(this)?;
-    let node_ids = arg_node_ids(&ctx, args, context)?;
+    let node_ids = arg_node_ids(&ctx, args, context, Some(anchor_id))?;
     let mut doc = ctx.doc.borrow_mut();
     doc.mutate().replace_with_nodes(anchor_id, &node_ids);
     Ok(JsValue::undefined())
@@ -616,21 +643,7 @@ fn add_event_listener(
     }
 
     // Parse options (bool `capture` or `{ capture, once }`)
-    let mut capture = false;
-    let mut once = false;
-    match args.get(2) {
-        Some(options) if options.is_object() => {
-            let options = options.as_object().unwrap();
-            capture = options
-                .get(boa_engine::js_string!("capture"), context)?
-                .to_boolean();
-            once = options
-                .get(boa_engine::js_string!("once"), context)?
-                .to_boolean();
-        }
-        Some(options) => capture = options.to_boolean(),
-        None => {}
-    }
+    let (capture, once) = listener_options(args, context)?;
 
     let mut state = ctx.state.borrow_mut();
     let listeners = state
@@ -649,6 +662,8 @@ fn add_event_listener(
             callback,
             capture,
             once,
+            #[cfg(feature = "ahcut")]
+            registration: Default::default(),
         });
     }
 
@@ -667,15 +682,7 @@ fn remove_event_listener(
         return Ok(JsValue::undefined());
     };
 
-    let capture = match args.get(2) {
-        Some(options) if options.is_object() => options
-            .as_object()
-            .unwrap()
-            .get(boa_engine::js_string!("capture"), context)?
-            .to_boolean(),
-        Some(options) => options.to_boolean(),
-        None => false,
-    };
+    let capture = listener_capture(args, context)?;
 
     let mut state = ctx.state.borrow_mut();
     if let Some(listeners) = state
@@ -685,6 +692,29 @@ fn remove_event_listener(
     {
         listeners.retain(|l| !(JsObject::equals(&l.callback, &callback) && l.capture == capture));
     }
-
     Ok(JsValue::undefined())
+}
+
+pub(crate) fn listener_capture(args: &[JsValue], context: &mut Context) -> JsResult<bool> {
+    Ok(match args.get(2) {
+        Some(options) if options.is_object() => options
+            .as_object()
+            .unwrap()
+            .get(boa_engine::js_string!("capture"), context)?
+            .to_boolean(),
+        Some(options) => options.to_boolean(),
+        None => false,
+    })
+}
+
+pub(crate) fn listener_options(args: &[JsValue], context: &mut Context) -> JsResult<(bool, bool)> {
+    let capture = listener_capture(args, context)?;
+    let once = if let Some(options) = args.get(2).and_then(JsValue::as_object) {
+        options
+            .get(boa_engine::js_string!("once"), context)?
+            .to_boolean()
+    } else {
+        false
+    };
+    Ok((capture, once))
 }

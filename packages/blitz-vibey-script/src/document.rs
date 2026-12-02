@@ -12,6 +12,7 @@ use blitz_traits::events::{DomEvent, UiEvent};
 use url::Url;
 use web_time::Instant;
 
+use crate::clock::ScriptClock;
 use crate::event_handler::ScriptEventHandler;
 use crate::fetch::{DefaultScriptFetcher, FetchError, ScriptFetcher, document_may_load};
 use crate::runtime::ScriptRuntime;
@@ -47,12 +48,60 @@ pub struct ScriptDocument {
 }
 
 impl ScriptDocument {
+    /// Observe operations during seek, settle and the jobs these hooks trigger.
+    #[cfg(feature = "ahcut")]
+    pub fn begin_sample_hook(&mut self) {
+        self.runtime.ctx.state.borrow_mut().sample_hook.begin();
+    }
+
+    /// Stop observing and return the first effect the host must act on.
+    #[cfg(feature = "ahcut")]
+    pub fn finish_sample_hook(&mut self) -> Option<crate::SampleEffect> {
+        self.runtime.sample_promise = None;
+        self.runtime.ctx.state.borrow_mut().sample_hook.finish()
+    }
+
+    /// Call the page's seek and optional settle hooks at the same stopped instant.
+    #[cfg(feature = "ahcut")]
+    pub fn start_sample(&mut self, seconds: f64) -> Result<(), &'static str> {
+        self.runtime.start_sample(seconds)?;
+        self.request_redraw();
+        self.arm_timer_thread();
+        Ok(())
+    }
+
+    /// Query the native promise after draining work. A rejection enters the normal error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn sample_settled(&mut self) -> Result<bool, &'static str> {
+        self.runtime.sample_settled()
+    }
+
     /// Parse HTML into a [`ScriptDocument`].
     ///
     /// Note: this does *not* execute any scripts yet. Call
     /// [`execute_scripts`](Self::execute_scripts) to do so (or rely on the
     /// first `poll` doing it automatically).
-    pub fn from_html(html: &str, mut config: DocumentConfig) -> Self {
+    pub fn from_html(html: &str, config: DocumentConfig) -> Self {
+        Self::from_html_with_clock(html, config, ScriptClock::default())
+    }
+
+    /// Parse with an explicit Unix epoch in milliseconds, chosen by the embedder.
+    ///
+    /// The stopped clock is injected before Boa and bootstrap construction, so
+    /// the first project script observes exactly this epoch. Negative epochs are
+    /// valid within ECMAScript Date's inclusive +/-8.64e15ms range. Invalid input
+    /// is refused before document construction. No production epoch is selected.
+    /// This constructor disables the real-time timer thread; drive time manually.
+    pub fn from_html_with_virtual_epoch(
+        html: &str,
+        config: DocumentConfig,
+        epoch_millis: i64,
+    ) -> Result<Self, &'static str> {
+        let clock = ScriptClock::virtual_at_epoch(epoch_millis)?;
+        Ok(Self::from_html_with_clock(html, config, clock).without_timer_thread())
+    }
+
+    fn from_html_with_clock(html: &str, mut config: DocumentConfig, clock: ScriptClock) -> Self {
         if config.html_parser_provider.is_none() {
             config.html_parser_provider = Some(Arc::new(HtmlProvider));
         }
@@ -62,7 +111,7 @@ impl ScriptDocument {
         DocumentHtmlParser::parse_into_mutator(&mut mutr, html);
         drop(mutr);
 
-        Self::from_base_document(doc)
+        Self::from_base_document_with_clock(doc, clock)
     }
 
     /// Wrap an already-parsed [`BaseDocument`] in a [`ScriptDocument`] without
@@ -75,6 +124,24 @@ impl ScriptDocument {
     /// an HTML parser provider (e.g. `blitz_html::HtmlProvider`) set in its
     /// [`DocumentConfig`].
     pub fn from_base_document(doc: BaseDocument) -> Self {
+        Self::from_base_document_with_clock(doc, ScriptClock::default())
+    }
+
+    /// Wrap an already parsed document with the same explicit-epoch guarantee
+    /// as [`from_html_with_virtual_epoch`](Self::from_html_with_virtual_epoch).
+    /// The embedder must rebuild, rather than rewind a live document, for seeks
+    /// requiring earlier state. The timer thread is disabled for this constructor.
+    pub fn from_base_document_with_virtual_epoch(
+        doc: BaseDocument,
+        epoch_millis: i64,
+    ) -> Result<Self, &'static str> {
+        let clock = ScriptClock::virtual_at_epoch(epoch_millis)?;
+        Ok(Self::from_base_document_with_clock(doc, clock).without_timer_thread())
+    }
+
+    fn from_base_document_with_clock(doc: BaseDocument, clock: ScriptClock) -> Self {
+        #[cfg(feature = "ahcut")]
+        doc.freeze_font_stylesheets();
         // The default base url (set when `DocumentConfig.base_url` is `None`) is a
         // meaningless data url. Treat it as "no base url".
         let base_url = Some(doc.base_url().clone()).filter(|url| url.scheme() != "data");
@@ -82,7 +149,12 @@ impl ScriptDocument {
         let inner = Rc::new(RefCell::new(doc));
         let fetcher: Rc<RefCell<Box<dyn ScriptFetcher>>> =
             Rc::new(RefCell::new(Box::new(DefaultScriptFetcher)));
-        let runtime = ScriptRuntime::new(Rc::clone(&inner), base_url.as_ref(), Rc::clone(&fetcher));
+        let runtime = ScriptRuntime::new(
+            Rc::clone(&inner),
+            base_url.as_ref(),
+            Rc::clone(&fetcher),
+            clock,
+        );
 
         Self {
             inner,
@@ -118,6 +190,9 @@ impl ScriptDocument {
     /// ordering without wall-clock waiting. Should be combined with
     /// [`without_timer_thread`](Self::without_timer_thread) (the timer thread
     /// sleeps in real time).
+    /// This legacy switch retains Boa's previously captured wall-time epoch.
+    /// For reproducible Date origins, construct with
+    /// [`from_html_with_virtual_epoch`](Self::from_html_with_virtual_epoch).
     pub fn with_virtual_time(self) -> Self {
         self.runtime.ctx.state.borrow().clock.make_virtual();
         self
@@ -130,8 +205,21 @@ impl ScriptDocument {
 
     /// Advance a virtual clock to `deadline` (never backwards). Does nothing
     /// unless [`with_virtual_time`](Self::with_virtual_time) was used.
+    /// An explicit-epoch constructor also enables this method. If the requested
+    /// advance exceeds Date's range, it is refused and recorded in
+    /// [`take_js_errors`](Self::take_js_errors); the clock does not change.
+    /// Use [`try_advance_clock_to`](Self::try_advance_clock_to) to receive the error.
     pub fn advance_clock_to(&mut self, deadline: Instant) {
-        self.runtime.ctx.state.borrow().clock.advance_to(deadline);
+        if let Err(error) = self.try_advance_clock_to(deadline) {
+            self.record_error(error.to_string());
+        }
+    }
+
+    /// Checked forward advance. Earlier deadlines do not rewind a live clock.
+    /// Explicit epochs refuse overflow/out-of-range Date values atomically.
+    /// The legacy `advance_clock_to` reports the same refusal in JS diagnostics.
+    pub fn try_advance_clock_to(&mut self, deadline: Instant) -> Result<(), &'static str> {
+        self.runtime.ctx.state.borrow().clock.advance_to(deadline)
     }
 
     /// Override the [`ScriptFetcher`] used to load external (`src="..."`) scripts
@@ -197,13 +285,27 @@ impl ScriptDocument {
         self.runtime
             .set_ready_state(crate::state::ReadyState::Interactive);
         self.runtime.dispatch_document_event("DOMContentLoaded");
+        self.finish_window_load();
+
+        self.request_redraw();
+        self.arm_timer_thread();
+    }
+
+    fn finish_window_load(&mut self) -> bool {
+        #[cfg(feature = "ahcut")]
+        if !matches!(
+            self.runtime.ctx.state.borrow().ready_state,
+            crate::state::ReadyState::Interactive
+        ) || self.inner.borrow().has_load_blocking_image()
+        {
+            return false;
+        }
         self.runtime
             .set_ready_state(crate::state::ReadyState::Complete);
         self.runtime.install_body_onload_attribute();
         self.runtime.dispatch_window_event("load");
 
-        self.request_redraw();
-        self.arm_timer_thread();
+        true
     }
 
     /// The resolved URLs of the document's external (`<script src="...">`) scripts,
@@ -229,6 +331,43 @@ impl ScriptDocument {
             Some(base) => base.join(src).ok(),
             None => Url::parse(src).ok(),
         }
+    }
+
+    /// Evaluate a trusted installer function and call it with a private `makeRefusal(message)`.
+    /// Install before evaluating page code. Keep the factory inside the SDK closure. Uncaught
+    /// errors it creates carry their original message in [`Self::take_uncaught_errors`].
+    #[cfg(feature = "ahcut")]
+    pub fn install_host_sdk(&mut self, source: &str) {
+        self.runtime.install_host_sdk(source);
+    }
+
+    /// Call a zero-argument method on the private object returned by the installer.
+    /// The embedder chooses the method. Any exception enters the document's ordinary error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn call_host_sdk(&mut self, method: &str) {
+        self.runtime.call_host_sdk(method);
+    }
+
+    /// Read a fixed-size array of counts from a private SDK method, without a microtask checkpoint.
+    #[cfg(feature = "ahcut")]
+    pub fn host_sdk_counters<const N: usize>(&mut self, method: &str) -> Option<[u32; N]> {
+        crate::refusal::counters(
+            self.runtime.host_sdk.as_ref(),
+            method,
+            &mut self.runtime.context,
+        )
+    }
+
+    /// First ordinary unhandled rejection and total count since the last drain.
+    /// Tagged native rejections enter the ordered error queue.
+    #[cfg(feature = "ahcut")]
+    pub fn take_rejection_warnings(&mut self) -> Option<(String, u32)> {
+        self.runtime
+            .ctx
+            .state
+            .borrow_mut()
+            .rejection_warnings
+            .take()
     }
 
     /// Evaluate arbitrary JavaScript code in the document's script context
@@ -257,6 +396,15 @@ impl ScriptDocument {
     /// `tracing` feature is enabled errors are additionally logged via
     /// `tracing::error!`.
     pub fn take_js_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.runtime.ctx.state.borrow_mut().uncaught_errors)
+            .into_iter()
+            .map(|error| error.message)
+            .collect()
+    }
+
+    /// Drain the same ordered, bounded queue as [`Self::take_js_errors`], retaining native refusal details.
+    #[cfg(feature = "ahcut")]
+    pub fn take_uncaught_errors(&mut self) -> Vec<crate::UncaughtScriptError> {
         std::mem::take(&mut self.runtime.ctx.state.borrow_mut().uncaught_errors)
     }
 
@@ -454,6 +602,19 @@ impl Document for ScriptDocument {
         }
 
         ran |= self.runtime.run_due_timers();
+        #[cfg(feature = "ahcut")]
+        {
+            ran |= self.runtime.poll_images();
+        }
+        #[cfg(feature = "ahcut")]
+        if self.runtime.poll_font_loads() {
+            self.runtime.run_jobs("font completion microtasks");
+            ran = true;
+        }
+        #[cfg(feature = "ahcut")]
+        {
+            ran |= self.finish_window_load();
+        }
 
         // Dispatch events queued on the document by scripts (e.g. focus events from
         // `element.focus()`) or by the embedder since it was last driven

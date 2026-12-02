@@ -168,6 +168,12 @@ impl DocumentMutator<'_> {
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> NodeId {
         let mut data = ElementData::new(name, attrs);
+        #[cfg(feature = "ahcut")]
+        if let Some(inline) = data.attr(local_name!("style")) {
+            let _ = self
+                .doc
+                .admit_script_style(crate::StyleInput::Declarations, inline);
+        }
         data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
 
         // Stylo data is created by the style traversal (`ensure_data`): Stylo treats an
@@ -314,6 +320,16 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        #[cfg(feature = "ahcut")]
+        if name.local == local_name!("style")
+            && name.ns == ns!()
+            && self
+                .doc
+                .admit_script_style(crate::StyleInput::Declarations, value)
+                .is_err()
+        {
+            return;
+        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -411,6 +427,15 @@ impl DocumentMutator<'_> {
 
         if *attr == local_name!("disabled") && element.can_be_disabled() {
             node.disable();
+            return;
+        }
+
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html)
+            && name.ns == ns!()
+            && (tag, attr) == tag_and_attr!("img", "src")
+        {
+            self.doc.select_html_image(node_id);
             return;
         }
 
@@ -547,6 +572,14 @@ impl DocumentMutator<'_> {
             return;
         }
 
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html)
+            && name.ns == ns!()
+            && (tag, attr) == tag_and_attr!("img", "src")
+        {
+            self.doc.select_html_image(node_id);
+            return;
+        }
         if name.ns == ns!() && *attr == local_name!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -1207,6 +1240,10 @@ impl<'doc> DocumentMutator<'doc> {
                 return;
             };
 
+            #[cfg(feature = "ahcut")]
+            if element.uses_image_facts() {
+                doc.image_facts_nodes.insert(node_id);
+            }
             // Custom widgets replace the element's built-in tag-specific behaviour
             #[cfg(feature = "custom-widget")]
             let has_custom_widget = element.custom_widget_data().is_some();
@@ -1348,6 +1385,9 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn load_linked_stylesheet(&mut self, target_id: NodeId) {
+        if self.doc.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
         let node = &self.doc.nodes[target_id];
 
         let mut is_in_head = false;
@@ -1386,6 +1426,13 @@ impl<'doc> DocumentMutator<'doc> {
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),
                 abort_signal: self.doc.abort_signal.clone(),
+                font_loads: self.doc.font_loads.clone(),
+                font_stylesheets: self.doc.font_stylesheets.clone(),
+                #[cfg(feature = "ahcut")]
+                _pending: self
+                    .doc
+                    .font_stylesheets
+                    .pending(self.doc.shell_provider.clone()),
             },
         );
 
@@ -1403,6 +1450,10 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn unload_stylesheet(&mut self, node_id: NodeId) {
+        if self.doc.refuse_frozen_font_stylesheet_mutation() {
+            return;
+        }
+        self.doc.retire_font_faces_for_node(node_id);
         let node = &mut self.doc.nodes[node_id];
         let Some(element) = node.element_data_mut() else {
             unreachable!();
@@ -1424,6 +1475,8 @@ impl<'doc> DocumentMutator<'doc> {
             .force_stylesheet_origins_dirty(OriginSet::all());
 
         self.doc.nodes_to_stylesheet.remove(&node_id);
+        #[cfg(feature = "ahcut")]
+        self.doc.filter_author_sources.remove(&node_id);
         self.doc.stylesheet_generation += 1;
     }
 
@@ -1433,6 +1486,17 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        #[cfg(feature = "ahcut")]
+        if element.name.ns == ns!(html) && element.name.local == local_name!("img") {
+            if element.image_selection.is_none() {
+                self.doc.select_html_image(target_id);
+            }
+            return;
+        }
+        // A checked render records the external image of an SVG and never loads it (see `parse_svg`).
+        if cfg!(feature = "ahcut") && element.name.ns == ns!(svg) {
+            return;
+        }
         let raw_src = if element.name.ns == ns!(svg) {
             // usvg resolves `data:` URLs and `#fragment` references itself
             element
@@ -1534,6 +1598,10 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
+        // Matched before the button branch, so the node borrow ends before the tree is mutated.
+        #[cfg(feature = "file-input")]
+        let is_file_input = matches!((tagname, type_attr), ("input", Some("file")));
+
         // Add content of "value" attribute as a text node child if:
         //   - Tag name is
         if let ("input", Some("button" | "submit" | "reset"), Some(value)) =
@@ -1542,10 +1610,9 @@ impl<'doc> DocumentMutator<'doc> {
             let value = value.to_string();
             let id = self.create_text_node(&value);
             self.append_children(target_id, &[id]);
-            return;
         }
         #[cfg(feature = "file-input")]
-        if let ("input", Some("file")) = (tagname, type_attr) {
+        if is_file_input {
             let button_id = self.create_element(
                 qual_name!("button", html),
                 vec![

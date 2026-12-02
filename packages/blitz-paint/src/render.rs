@@ -2,6 +2,8 @@ mod background;
 mod border;
 mod box_shadow;
 mod clip_path;
+#[cfg(feature = "ahcut")]
+mod filter_effects;
 mod form_controls;
 mod mask;
 
@@ -22,8 +24,7 @@ use crate::text::{DrawTextContext, TextPaintOptions};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
-    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
-    TextNodeData,
+    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, TextInputData, TextNodeData,
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
@@ -131,6 +132,25 @@ pub struct BlitzDomPainter<'dom, 'a> {
     #[cfg(feature = "scrollbars")]
     pub(crate) scrollbar_drag_target: Option<blitz_dom::node::ScrollbarRef>,
     pub(crate) layer_manager: LayerManager,
+    /// The first refusal of a checked paint.
+    #[cfg(feature = "ahcut")]
+    pub(crate) filter_error: RefCell<Option<anyrender::filters::FilterError>>,
+    /// Set by `try_paint_scene`.
+    #[cfg(feature = "ahcut")]
+    pub(crate) checked_filters: bool,
+    #[cfg(feature = "ahcut")]
+    pub(crate) project_images: RefCell<
+        std::collections::BTreeMap<
+            u32,
+            (blitz_traits::net::ImageFacts, Option<anyrender::ResourceId>),
+        >,
+    >,
+    /// Local ink bounds used for CSS filter crops, shared across both checked paint walks.
+    #[cfg(feature = "ahcut")]
+    ink_bounds: RefCell<HashMap<NodeId, Option<Rect>>>,
+    /// Only offscreen subtrees are queried. A descendant's blur can reach the viewport.
+    #[cfg(feature = "ahcut")]
+    contains_blur: RefCell<HashMap<NodeId, bool>>,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
@@ -191,6 +211,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             #[cfg(feature = "scrollbars")]
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
+            #[cfg(feature = "ahcut")]
+            filter_error: RefCell::new(None),
+            #[cfg(feature = "ahcut")]
+            checked_filters: false,
+            #[cfg(feature = "ahcut")]
+            project_images: RefCell::default(),
+            #[cfg(feature = "ahcut")]
+            ink_bounds: RefCell::default(),
+            #[cfg(feature = "ahcut")]
+            contains_blur: RefCell::default(),
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
             custom_widget_scenes,
@@ -259,7 +289,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 x: self.initial_x - (viewport_scroll.x * self.scale),
                 y: self.initial_y - (viewport_scroll.y * self.scale),
             }),
-            viewport_clip_rect,
+            CullClip {
+                bounds: viewport_clip_rect,
+                #[cfg(feature = "ahcut")]
+                in_blur_source: false,
+            },
         );
 
         // Render debug overlay
@@ -311,13 +345,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
     /// Paint an SVG image as its own isolated group, so blend modes inside the image
     /// composite with the image's own content rather than the page behind it.
+    /// Every path that paints `ImageData::Svg` must come through here, so the sink sees each painted project row.
     #[cfg(feature = "svg")]
     pub(crate) fn draw_svg_image(
         &self,
         scene: &mut impl PaintScene,
-        tree: &anyrender_svg::usvg::Tree,
+        svg: &blitz_dom::node::SvgImageData,
         transform: Affine,
     ) {
+        // A sink without sources refuses the kind and records none. Nothing registered outlives the call.
+        #[cfg(feature = "ahcut")]
+        if let Some(asset) = svg.source
+            && let Ok(id) =
+                scene.try_register_custom_resource(Box::new(blitz_traits::net::SvgSource { asset }))
+        {
+            scene.unregister_resource(id);
+        }
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
         self.layer_manager.maybe_with_layer(
             scene,
@@ -333,7 +376,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             ),
             None,
             None,
-            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+            |scene| anyrender_svg::render_svg_tree(scene, &svg.tree, transform),
         );
     }
 
@@ -351,7 +394,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             !display.is_inline_flow() && !is_internal_table_box_other_than_cell
         };
         let element = node.element_data();
-        let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
+        let clips_both_axes = element
+            .and_then(|e| e.image_data())
+            .and_then(|image| image.intrinsic_raster_size())
+            .is_some()
             || element.and_then(|e| e.sub_doc_data()).is_some()
             || element.and_then(|e| e.text_input_data()).is_some()
             || contain_paint;
@@ -458,8 +504,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         scene: &mut impl PaintScene,
         node_id: NodeId,
         parent_style_transform: Affine,
-        clip_rect: Rect,
+        cull: CullClip,
     ) {
+        let clip_rect = cull.bounds;
         let node = &self.dom.as_ref().tree()[node_id];
 
         // Early return if the element is hidden
@@ -529,16 +576,58 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             y: -self.initial_y,
         }) * transform;
         let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
+        #[cfg(feature = "ahcut")]
+        let css_blur = self
+            .checked_filters
+            .then(|| {
+                filter_effects::CssBlur::from_css(
+                    &effects.filter.0,
+                    self.scale,
+                    screen_transform,
+                    clip_rect,
+                )
+            })
+            .flatten();
+        #[cfg(feature = "ahcut")]
+        if css_blur.is_some() && screen_transform.determinant() == 0.0 {
+            return;
+        }
+        #[cfg(feature = "ahcut")]
+        let clip_rect = css_blur.map_or(clip_rect, |blur| blur.source_clip);
+        #[cfg(feature = "ahcut")]
+        let filter_outer_decoration = self.checked_filters && !effects.filter.0.is_empty();
+        #[cfg(not(feature = "ahcut"))]
+        let filter_outer_decoration = false;
 
         // Cull elements that fall entirely outside the current clip rectangle. In addition to
         // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
         // also culls elements scrolled out of view inside a clipping/scrolling container.
-        if screen_bbox.x1 < clip_rect.x0
-            || screen_bbox.x0 > clip_rect.x1
-            || screen_bbox.y1 < clip_rect.y0
-            || screen_bbox.y0 > clip_rect.y1
-        {
-            return;
+        // A checked paint resolves the filter of every box, even off-screen, so that no refusal is skipped.
+        #[cfg(feature = "ahcut")]
+        let may_cull = !self.checked_filters || effects.filter.0.is_empty();
+        #[cfg(not(feature = "ahcut"))]
+        let may_cull = true;
+        let outside_clip = |rect: Rect| {
+            rect.x1 < clip_rect.x0
+                || rect.x0 > clip_rect.x1
+                || rect.y1 < clip_rect.y0
+                || rect.y0 > clip_rect.y1
+        };
+        if may_cull && outside_clip(screen_bbox) {
+            // A source outside the expanded clip may still cast a shadow or draw
+            // an overhanging glyph into the blur. Cull only when its ink also misses.
+            #[cfg(feature = "ahcut")]
+            let can_skip = !self.checked_filters
+                || (!self.subtree_has_blur(node)
+                    && (!cull.in_blur_source
+                        || self.source_ink(node, screen_transform).is_some_and(|ink| {
+                            outside_clip(screen_transform.transform_rect_bbox(ink))
+                        })));
+            #[cfg(not(feature = "ahcut"))]
+            let can_skip = true;
+            if can_skip {
+                return;
+            }
         }
 
         // Cull elements whose transformed geometry is not representable in f32 (e.g.
@@ -636,9 +725,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let paints_own_box = !node.is_inline_with_only_block_children();
 
-        cx.draw_outline(scene);
-        if paints_own_box {
-            cx.draw_outset_box_shadow(scene);
+        if !filter_outer_decoration {
+            cx.draw_outer_decoration(scene, paints_own_box);
         }
 
         // clip-path clip ayer
@@ -663,6 +751,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
                 let backdrop_filter =
                     convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
+                #[cfg(feature = "ahcut")]
+                let (filter, backdrop_filter) = if self.checked_filters {
+                    self.resolve_checked_filters(
+                        node_id,
+                        border_box,
+                        &effects.filter.0,
+                        &effects.backdrop_filter.0,
+                        css_blur.map(|blur| blur.with_ink(self.source_ink(node, screen_transform))),
+                    )
+                } else {
+                    (filter, backdrop_filter)
+                };
 
                 // Adjust effect layer clip by filter expansion area
                 //
@@ -683,6 +783,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 effect_layer_clip.x1 += filter_expansion_area.x1;
                 effect_layer_clip.y1 += filter_expansion_area.y1;
 
+                // A resolved SVG filter crops its output to its filter region.
+                #[cfg(feature = "ahcut")]
+                if let Some(region) = filter.as_ref().and_then(|f| f.output_region()) {
+                    effect_layer_clip = region;
+                }
+
                 // Opacity/Filter layer if box has opacity or a filter.
                 // Clipped to border-box as it needs to include the background and borders.
                 self.layer_manager.maybe_with_layer(
@@ -695,6 +801,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     filter,
                     backdrop_filter,
                     |scene| {
+                        if filter_outer_decoration {
+                            cx.draw_outer_decoration(scene, paints_own_box);
+                        }
                         if paints_own_box {
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
@@ -741,7 +850,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_text_input_text(scene, content_position);
                                 cx.draw_inline_layout(scene, content_position);
                                 cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
+                                cx.for_each_paint_child(cx.transform, |child, parent| {
+                                    cx.render_node(
+                                        scene,
+                                        child,
+                                        parent,
+                                        CullClip {
+                                            bounds: child_clip_rect,
+                                            #[cfg(feature = "ahcut")]
+                                            in_blur_source: cull.in_blur_source
+                                                || css_blur.is_some(),
+                                        },
+                                    );
+                                });
                             },
                         );
 
@@ -772,7 +893,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         scene: &mut impl PaintScene,
         node_id: NodeId,
         parent_style_transform: Affine,
-        clip_rect: Rect,
+        clip_rect: CullClip,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
@@ -852,22 +973,20 @@ fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: 
     Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
 }
 
-/// Ensure that the `resized_image` field has a correctly sized image
-fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
-    peniko::ImageBrush {
-        image: ImageData {
-            data: image.data.clone(),
-            format: peniko::ImageFormat::Rgba8,
-            width: image.width,
-            height: image.height,
-            alpha_type: peniko::ImageAlphaType::Alpha,
-        },
-        sampler: ImageSampler {
-            x_extend: peniko::Extend::Repeat,
-            y_extend: peniko::Extend::Repeat,
-            quality,
-            alpha: 1.0,
-        },
+/// A single native tile samples its own edge colour. Repeating axes wrap.
+fn raster_sampler(quality: peniko::ImageQuality, repeat_x: bool, repeat_y: bool) -> ImageSampler {
+    let extend = |repeat| {
+        if repeat || !cfg!(feature = "ahcut") {
+            peniko::Extend::Repeat
+        } else {
+            peniko::Extend::Pad
+        }
+    };
+    ImageSampler {
+        x_extend: extend(repeat_x),
+        y_extend: extend(repeat_y),
+        quality,
+        alpha: 1.0,
     }
 }
 
@@ -889,12 +1008,26 @@ struct ElementCx<'dom, 'a> {
     custom_widget_scene: Option<&'a Scene>,
 }
 
+#[derive(Clone, Copy)]
+struct CullClip {
+    bounds: Rect,
+    #[cfg(feature = "ahcut")]
+    in_blur_source: bool,
+}
+
 /// Converts parley BoundingBox into peniko Rect
 fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
     peniko::kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1)
 }
 
 impl ElementCx<'_, '_> {
+    fn draw_outer_decoration(&self, scene: &mut impl PaintScene, paints_own_box: bool) {
+        self.draw_outline(scene);
+        if paints_own_box {
+            self.draw_outset_box_shadow(scene);
+        }
+    }
+
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:
     /// scroll`, or `auto` when the content overflows (never `hidden`/`clip`,
     /// which scroll only programmatically). Thumbs appear on scroll and fade
@@ -1023,6 +1156,15 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    fn inline_text_origin(&self, layout: &blitz_dom::node::TextLayout, position: Point) -> Vec2 {
+        // Text keeps its unrounded position; only box edges are snapped to whole pixels.
+        let subpixel = layout.content_box_subpixel_offset;
+        Vec2::new(
+            position.x + f64::from(subpixel.x),
+            position.y + f64::from(subpixel.y) + f64::from(layout.block_offset),
+        ) * self.scale
+    }
+
     fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
@@ -1032,14 +1174,9 @@ impl ElementCx<'_, '_> {
                     panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
                 });
 
-            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
-            let subpixel_offset = text_layout.content_box_subpixel_offset;
-            let pos = Point {
-                x: pos.x + subpixel_offset.x as f64,
-                y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
-            };
-            let transform =
-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+            let transform = self
+                .transform
+                .pre_translate(self.inline_text_origin(text_layout, pos));
 
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
@@ -1210,11 +1347,10 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_children(
+    fn for_each_paint_child(
         &self,
-        scene: &mut impl PaintScene,
         parent_style_transform: Affine,
-        clip_rect: Rect,
+        mut visit: impl FnMut(NodeId, Affine),
     ) {
         // Negative z_index hoisted nodes
 
@@ -1225,11 +1361,9 @@ impl ElementCx<'_, '_> {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
-                self.render_node(
-                    scene,
+                visit(
                     hoisted_child.node_id,
                     parent_style_transform.pre_translate(pos),
-                    clip_rect,
                 );
             }
         }
@@ -1258,7 +1392,7 @@ impl ElementCx<'_, '_> {
                 } else {
                     parent_style_transform
                 };
-                self.render_node(scene, *child_id, child_transform, clip_rect);
+                visit(*child_id, child_transform);
             }
         }
 
@@ -1270,11 +1404,9 @@ impl ElementCx<'_, '_> {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
-                self.render_node(
-                    scene,
+                visit(
                     hoisted_child.node_id,
                     parent_style_transform.pre_translate(pos),
-                    clip_rect,
                 );
             }
         }
@@ -1341,7 +1473,7 @@ impl ElementCx<'_, '_> {
                 x_offset.px(),
                 y_offset.px(),
                 |scene| {
-                    self.draw_svg_image(scene, &svg.tree, transform);
+                    self.draw_svg_image(scene, svg, transform);
                 },
             );
             return;
@@ -1367,7 +1499,7 @@ impl ElementCx<'_, '_> {
             None,
             None,
             |scene| {
-                self.draw_svg_image(scene, &svg.tree, transform);
+                self.draw_svg_image(scene, svg, transform);
             },
         );
     }
@@ -1400,11 +1532,47 @@ impl ElementCx<'_, '_> {
         );
     }
 
+    fn raster_paint(
+        &self,
+        image: &blitz_dom::node::ImageData,
+        sampler: ImageSampler,
+    ) -> Option<anyrender::Paint> {
+        match image {
+            blitz_dom::node::ImageData::Raster(image) => {
+                Some(anyrender::Paint::Image(peniko::ImageBrush {
+                    image: ImageData {
+                        data: image.data.clone(),
+                        format: peniko::ImageFormat::Rgba8,
+                        width: image.width,
+                        height: image.height,
+                        alpha_type: peniko::ImageAlphaType::Alpha,
+                    },
+                    sampler,
+                }))
+            }
+            #[cfg(feature = "ahcut")]
+            blitz_dom::node::ImageData::Facts(facts) if self.context.checked_filters => {
+                let mut images = self.context.project_images.borrow_mut();
+                let (_, resource) = images.entry(facts.asset).or_insert((*facts, None));
+                resource
+                    .map(|image| anyrender::Paint::Resource(peniko::ImageBrush { image, sampler }))
+            }
+            _ => None,
+        }
+    }
+
     fn draw_image(&self, scene: &mut impl PaintScene) {
-        if let Some(image) = self.element.raster_image_data() {
+        if let Some((image, (image_width, image_height))) = self
+            .element
+            .image_data()
+            .and_then(|image| image.intrinsic_raster_size().map(|size| (image, size)))
+        {
             let content_box = self.frame.content_box();
             let width = content_box.width() as u32;
             let height = content_box.height() as u32;
+            if content_box.width() <= 0.0 || content_box.height() <= 0.0 {
+                return;
+            }
             let x = content_box.origin().x;
             let y = content_box.origin().y;
 
@@ -1419,8 +1587,8 @@ impl ElementCx<'_, '_> {
                 height: height as f32,
             };
             let object_size = taffy::Size {
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image_width as f32,
+                height: image_height as f32,
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
@@ -1448,7 +1616,23 @@ impl ElementCx<'_, '_> {
                 x_offset.px(),
                 y_offset.px(),
                 |scene| {
-                    scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
+                    if let Some(brush) =
+                        self.raster_paint(image, raster_sampler(quality, false, false))
+                    {
+                        match brush {
+                            anyrender::Paint::Image(pixels) => {
+                                scene.draw_image(pixels.as_ref(), transform)
+                            }
+                            _ => scene.fill(
+                                Fill::NonZero,
+                                transform,
+                                brush.as_ref(),
+                                None,
+                                &Rect::new(0., 0., f64::from(image_width), f64::from(image_height)),
+                                AntiAliasing::Enabled,
+                            ),
+                        }
+                    }
                 },
             );
         }

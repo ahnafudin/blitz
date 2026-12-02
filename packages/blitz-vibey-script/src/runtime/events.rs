@@ -17,11 +17,44 @@ use crate::state::{DomCtx, Listener};
 /// steps) so that `window.onerror` / `addEventListener("error")` handlers
 /// observe it.
 pub(super) fn report_js_error(ctx: &DomCtx, context: &mut Context, what: &str, error: &JsError) {
+    report_js_error_to_host(ctx, context, what, error, false);
+}
+
+/// Preserve the original reason when a promise is still rejected at the end of its turn.
+#[cfg(feature = "ahcut")]
+pub(super) fn report_unhandled_rejection(ctx: &DomCtx, context: &mut Context, error: &JsError) {
+    report_js_error_to_host(ctx, context, "unhandled promise rejection", error, true);
+}
+
+fn report_js_error_to_host(
+    ctx: &DomCtx,
+    context: &mut Context,
+    what: &str,
+    error: &JsError,
+    _is_rejection: bool,
+) {
     #[cfg(feature = "tracing")]
     tracing::error!("Uncaught JS error in {what}: {error}");
+    let message = format!("Uncaught JS error in {what}: {error}");
+    #[cfg(feature = "ahcut")]
+    let message = crate::refusal::uncaught(message, error, context);
+    #[cfg(feature = "ahcut")]
+    if _is_rejection {
+        let mut state = ctx.state.borrow_mut();
+        if message.refusal.is_some() {
+            state.record_error(message);
+        } else {
+            // Retain one bounded example. Warning volume cannot displace a tagged exception.
+            let (_, count) = state
+                .rejection_warnings
+                .get_or_insert_with(|| (message.message.chars().take(512).collect(), 0));
+            *count = count.saturating_add(1);
+        }
+        return;
+    }
     let already_dispatching = {
         let mut state = ctx.state.borrow_mut();
-        state.record_error(format!("Uncaught JS error in {what}: {error}"));
+        state.record_error(message);
         std::mem::replace(&mut state.dispatching_error_event, true)
     };
     if already_dispatching {
@@ -409,7 +442,16 @@ impl ScriptRuntime {
         };
 
         let global: JsValue = context.global_object().into();
-        let event_obj = create_event(&ctx, name, false, false, &global, context);
+        #[cfg(feature = "ahcut")]
+        let target = if name == "load" {
+            let root = ctx.doc.borrow().root_node().id;
+            node_wrapper(&ctx, root, context).into()
+        } else {
+            global.clone()
+        };
+        #[cfg(not(feature = "ahcut"))]
+        let target = global.clone();
+        let event_obj = create_event(&ctx, name, false, false, &target, context);
         crate::dom::define_value(&event_obj, "currentTarget", global.clone(), context);
 
         let mut any_called = false;
@@ -460,16 +502,22 @@ pub(super) fn window_add_event_listener(
         return Ok(JsValue::undefined());
     };
 
+    #[cfg(feature = "ahcut")]
+    let (capture, once) = crate::dom::node::listener_options(args, context)?;
+    #[cfg(not(feature = "ahcut"))]
+    let (capture, once) = (false, false);
     let mut state = ctx.state.borrow_mut();
     let listeners = state.window_listeners.entry(event_type).or_default();
     if !listeners
         .iter()
-        .any(|l| JsObject::equals(&l.callback, &callback))
+        .any(|l| JsObject::equals(&l.callback, &callback) && l.capture == capture)
     {
         listeners.push(Listener {
             callback,
-            capture: false,
-            once: false,
+            capture,
+            once,
+            #[cfg(feature = "ahcut")]
+            registration: Default::default(),
         });
     }
     Ok(JsValue::undefined())
@@ -487,9 +535,13 @@ pub(super) fn window_remove_event_listener(
         return Ok(JsValue::undefined());
     };
 
+    #[cfg(feature = "ahcut")]
+    let capture = crate::dom::node::listener_capture(args, context)?;
+    #[cfg(not(feature = "ahcut"))]
+    let capture = false;
     let mut state = ctx.state.borrow_mut();
     if let Some(listeners) = state.window_listeners.get_mut(&event_type) {
-        listeners.retain(|l| !JsObject::equals(&l.callback, &callback));
+        listeners.retain(|l| !(JsObject::equals(&l.callback, &callback) && l.capture == capture));
     }
     Ok(JsValue::undefined())
 }

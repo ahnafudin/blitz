@@ -33,6 +33,10 @@ const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
 /// Pre-computed `Scene`s for each CustomWidget, keyed by `(document id, node id)`
 type CustomWidgetSceneMap = HashMap<(usize, NodeId), Scene>;
 
+/// A checked painter must bind visible project images before it accepts any draw commands.
+#[cfg(feature = "ahcut")]
+pub const IMAGE_BINDING_UNSUPPORTED: &str = "IMAGE_BINDING_UNSUPPORTED:the paint sink cannot bind a frozen project image; use a project-image recording sink";
+
 /// Paint a [`blitz_dom::BaseDocument`] by pushing drawing commands into
 /// an impl [`anyrender::PaintScene`].
 ///
@@ -79,6 +83,101 @@ pub fn paint_scene(
     // );
 }
 
+/// Paint like [`paint_scene`], but refuse instead of drawing approximately: every URL filter must resolve to a
+/// supported SVG Gaussian chain, whose author style sheets have known provenance; SVG text and SVG images that are
+/// not `data:` URLs are refused; resources must be loaded and the document must not hold subdocuments. An error
+/// means nothing that was pushed into `scene` may be shown.
+///
+/// The sink or caller releases retained project-image registrations after the frame is consumed or discarded.
+#[cfg(feature = "ahcut")]
+pub fn try_paint_scene(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> Result<(), anyrender::filters::FilterError> {
+    use anyrender::filters::FilterError;
+    if let Some(message) = doc.svg_limit_summary() {
+        return Err(FilterError::Unsupported(message));
+    }
+    if let Some(message) = doc.script_style_refusal() {
+        return Err(FilterError::Unsupported(message));
+    }
+    if !scale.is_finite() || scale <= 0.0 || width == 0 || height == 0 {
+        return Err(FilterError::Invalid("paint viewport or scale"));
+    }
+    if doc.has_pending_critical_resources() {
+        return Err(FilterError::Invalid("paint resources not ready"));
+    }
+    if doc.tree().iter().any(|(_, node)| {
+        node.element_data()
+            .is_some_and(|e| &*e.name.local == "iframe")
+    }) {
+        return Err(FilterError::Unsupported("subdocument paint"));
+    }
+    // Replacing an author sheet can remove every URL filter without any filter being resolved, so the document
+    // is admitted before any widget or paint work.
+    doc.validate_filter_stylesheet_provenance()?;
+    // SVG text is shaped from usvg's font database, which a build without system fonts leaves empty.
+    if doc.first_svg_text().is_some() {
+        return Err(FilterError::Unsupported(
+            "SVG text is not drawn: <text>, <tspan>, <textPath> and <tref> are refused",
+        ));
+    }
+    // usvg did not load it (the resolver opens nothing).
+    if doc.first_svg_external_image().is_some() {
+        return Err(FilterError::Unsupported(
+            "SVG image source: an image inside SVG may come only from a data: URL",
+        ));
+    }
+
+    #[allow(unused_mut)]
+    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
+    #[cfg(feature = "custom-widget")]
+    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
+
+    let has_image_facts = doc.has_image_facts();
+    let mut generator = BlitzDomPainter::new(
+        doc,
+        scale,
+        width,
+        height,
+        x_offset as f64,
+        y_offset as f64,
+        &custom_widget_scenes,
+    );
+    generator.checked_filters = true;
+    // A cached image may be detached, hidden or superseded. Use the same clipped paint walk to
+    // determine whether its brush is needed before publishing a single command to the caller.
+    if has_image_facts {
+        generator.paint_scene(&mut anyrender::NullScenePainter);
+        if let Some(error) = generator.filter_error.borrow_mut().take() {
+            return Err(error);
+        }
+        let images = generator.project_images.get_mut();
+        if images
+            .values_mut()
+            .try_for_each(|(facts, resource)| {
+                *resource = Some(scene.try_register_custom_resource(Box::new(*facts))?);
+                Ok::<_, anyrender::RegisterResourceError>(())
+            })
+            .is_err()
+        {
+            for id in images.values().filter_map(|(_, resource)| *resource) {
+                scene.unregister_resource(id);
+            }
+            return Err(FilterError::Unsupported(IMAGE_BINDING_UNSUPPORTED));
+        }
+    }
+    generator.paint_scene(scene);
+    match generator.filter_error.borrow_mut().take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 #[cfg(feature = "custom-widget")]
 fn build_custom_widget_scenes(
     custom_widget_scenes: &mut CustomWidgetSceneMap,

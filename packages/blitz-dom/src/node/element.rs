@@ -81,6 +81,10 @@ pub struct ElementData {
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
 
+    /// Current request of an HTML image, including a detached image created by script.
+    #[cfg(feature = "ahcut")]
+    pub image_selection: Option<Box<crate::ImageSelection>>,
+
     pub background_images: ThinVec<Option<ImageResourceData>>,
 
     pub mask_images: ThinVec<Option<ImageResourceData>>,
@@ -325,6 +329,8 @@ impl Clone for ElementData {
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
+            #[cfg(feature = "ahcut")]
+            image_selection: None,
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
@@ -444,6 +450,8 @@ impl ElementData {
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
+            #[cfg(feature = "ahcut")]
+            image_selection: None,
             template_contents: None,
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
@@ -555,6 +563,17 @@ impl ElementData {
             local_name!("details") | local_name!("dialog")
         ) && self.has_attr(local_name!("open"));
         self.element_state.set(ElementState::OPEN, is_open);
+    }
+
+    #[cfg(feature = "ahcut")]
+    pub(crate) fn uses_image_facts(&self) -> bool {
+        matches!(self.image_data(), Some(ImageData::Facts(_)))
+            || self
+                .background_images
+                .iter()
+                .chain(self.mask_images.iter())
+                .flatten()
+                .any(|layer| matches!(layer.image, ImageData::Facts(_)))
     }
 
     pub fn image_data(&self) -> Option<&ImageData> {
@@ -916,9 +935,43 @@ impl RasterImageData {
 #[derive(Debug, Clone)]
 pub enum ImageData {
     Raster(RasterImageData),
+    #[cfg(feature = "ahcut")]
+    Facts(blitz_traits::net::ImageFacts),
     #[cfg(feature = "svg")]
     Svg(SvgImageData),
     None,
+}
+
+impl ImageData {
+    /// The natural size exposed by a 1x HTML image, independent of its CSS box.
+    #[cfg(feature = "ahcut")]
+    pub fn natural_size(&self) -> (u32, u32) {
+        #[cfg(feature = "svg")]
+        if let Self::Svg(svg) = self {
+            // For a dimensionless SVG, the geometry of its painted children must
+            // not leak into the HTML image's default object size (300 by 150).
+            let (width, height) = if svg.viewbox_aspect_ratio().is_some() {
+                svg.intrinsic_size()
+            } else {
+                (
+                    svg.intrinsic_width().unwrap_or(300.0),
+                    svg.intrinsic_height().unwrap_or(150.0),
+                )
+            };
+            return (width as u32, height as u32);
+        }
+        self.intrinsic_raster_size().unwrap_or_default()
+    }
+
+    /// Oriented intrinsic dimensions of a raster, whether its pixels or just its facts are loaded.
+    pub fn intrinsic_raster_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Raster(raster) => Some((raster.width, raster.height)),
+            #[cfg(feature = "ahcut")]
+            Self::Facts(facts) => Some((facts.width, facts.height)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -962,6 +1015,8 @@ impl std::fmt::Debug for SpecialElementData {
             SpecialElementData::Stylesheet(_) => f.write_str("NodeSpecificData::Stylesheet"),
             SpecialElementData::Image(data) => match **data {
                 ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),
+                #[cfg(feature = "ahcut")]
+                ImageData::Facts(_) => f.write_str("NodeSpecificData::Image(Facts)"),
                 #[cfg(feature = "svg")]
                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
                 ImageData::None => f.write_str("NodeSpecificData::Image(None)"),

@@ -9,8 +9,12 @@
 pub(crate) mod document;
 pub(crate) mod element;
 pub(crate) mod event;
+#[cfg(feature = "ahcut")]
+mod font_mutations;
 pub(crate) mod hyperlink;
 pub(crate) mod node;
+#[cfg(feature = "ahcut")]
+mod script_insertion;
 pub(crate) mod selection;
 pub(crate) mod style;
 pub(crate) mod stylesheet;
@@ -75,6 +79,12 @@ pub(crate) fn node_wrapper(ctx: &DomCtx, node_id: NodeId, context: &mut Context)
         let node_data = doc.get_node(node_id).map(|node| &node.data);
         let proto = match node_data {
             Some(NodeData::Document(_)) => protos.document.clone(),
+            #[cfg(feature = "ahcut")]
+            Some(NodeData::Element(element)) if element.name.ns == markup5ever::ns!(html) => protos
+                .html_elements
+                .get::<str>(element.name.local.as_ref())
+                .unwrap_or(&protos.html_element)
+                .clone(),
             Some(NodeData::Element(_)) | Some(NodeData::AnonymousBlock(_)) => {
                 protos.element.clone()
             }
@@ -100,6 +110,8 @@ pub(crate) fn node_wrapper(ctx: &DomCtx, node_id: NodeId, context: &mut Context)
         .borrow_mut()
         .node_wrappers
         .insert(node_id, wrapper.clone());
+    #[cfg(feature = "ahcut")]
+    crate::runtime::image_events::initialize_attributes(ctx, node_id, &wrapper, context);
     wrapper
 }
 
@@ -212,6 +224,16 @@ pub(crate) fn to_rust_string(value: &JsValue, context: &mut Context) -> JsResult
 
 pub(crate) type NativeFnPtr = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+/// The native function of a DOM method or setter. With `ahcut`, it is guarded by the style sheet freeze.
+#[cfg(feature = "ahcut")]
+fn native(name: &str, setter: bool, body: NativeFnPtr) -> NativeFunction {
+    font_mutations::guarded(name, setter, body)
+}
+#[cfg(not(feature = "ahcut"))]
+fn native(_: &str, _: bool, body: NativeFnPtr) -> NativeFunction {
+    NativeFunction::from_fn_ptr(body)
+}
+
 /// Define a method on a prototype object
 pub(crate) fn define_method(
     obj: &JsObject,
@@ -220,7 +242,7 @@ pub(crate) fn define_method(
     body: NativeFnPtr,
     context: &mut Context,
 ) {
-    let function = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(body))
+    let function = FunctionObjectBuilder::new(context.realm(), native(name, false, body))
         .name(JsString::from(name))
         .length(length)
         .build();
@@ -245,14 +267,30 @@ pub(crate) fn define_accessor(
     setter: Option<NativeFnPtr>,
     context: &mut Context,
 ) {
+    define_native_accessor(
+        obj,
+        name,
+        getter.map(NativeFunction::from_fn_ptr),
+        setter.map(|s| native(name, true, s)),
+        context,
+    );
+}
+
+fn define_native_accessor(
+    obj: &JsObject,
+    name: &str,
+    getter: Option<NativeFunction>,
+    setter: Option<NativeFunction>,
+    context: &mut Context,
+) {
     let getter = getter.map(|g| {
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(g))
+        FunctionObjectBuilder::new(context.realm(), g)
             .name(JsString::from(format!("get {name}")))
             .length(0)
             .build()
     });
     let setter = setter.map(|s| {
-        FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(s))
+        FunctionObjectBuilder::new(context.realm(), s)
             .name(JsString::from(format!("set {name}")))
             .length(1)
             .build()
@@ -371,7 +409,13 @@ pub(crate) fn init_protos(ctx: &DomCtx, context: &mut Context) {
 
     let _ = object_proto;
 
+    #[cfg(feature = "ahcut")]
+    let (html_element, html_elements) = element::reflection::prototypes(&element_proto, context);
     ctx.state.borrow_mut().protos = Some(DomProtos {
+        #[cfg(feature = "ahcut")]
+        html_element,
+        #[cfg(feature = "ahcut")]
+        html_elements,
         node: node_proto,
         element: element_proto,
         character_data: character_data_proto,
