@@ -476,6 +476,30 @@ fn an_autofocus_element_is_refused_and_never_focused() {
     );
 }
 
+/// Local time is UTC whatever the machine's time zone, and `Temporal.Now` reads the document clock. Only a lane on a
+/// machine outside UTC (the PC, UTC+7) can fail the first three without the hook; every lane runs them.
+#[test]
+fn local_time_is_utc_and_temporal_reads_the_document_clock() {
+    let mut doc = ScriptDocument::from_html_with_virtual_epoch(
+        "<!doctype html><p>time</p>",
+        DocumentConfig::default(),
+        1_700_000_000_000,
+    )
+    .expect("a virtual epoch");
+    doc.execute_scripts();
+    assert_eq!(observe(&mut doc, "new Date().getTimezoneOffset()"), "0");
+    assert_eq!(observe(&mut doc, "new Date(0).getHours()"), "0");
+    assert!(observe(&mut doc, "new Date(0).toString()").contains("GMT+0000"));
+    assert_eq!(observe(&mut doc, "Temporal.Now.timeZoneId()"), "\"UTC\"");
+    assert_eq!(
+        observe(
+            &mut doc,
+            "Temporal.Now.instant().epochMilliseconds === Date.now()"
+        ),
+        "true"
+    );
+}
+
 fn document() -> ScriptDocument {
     let html = format!(
         r#"<!doctype html><html><head><style>{HEAD_SHEET}</style></head><body><div id="free"></div><div id="wrap"><div id="held"></div></div><div id="hidden"><div id="inside"></div></div><div id="holder"><style>#plain{{color:red}}</style></div><div id="plain"></div><svg width="10" height="10"><g id="g" style="position:absolute"></g></svg></body></html>"#

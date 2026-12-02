@@ -1,4 +1,5 @@
-//! Track rejected promises by identity until the current microtask checkpoint finishes.
+//! The runtime's host hooks: rejected promises tracked by identity until the current microtask checkpoint
+//! finishes, and, with `ahcut`, local time in UTC.
 
 use super::{
     ScriptRuntime,
@@ -44,6 +45,13 @@ impl HostHooks for Rejections {
                 self.pending.borrow_mut().remove(promise);
             }
         }
+    }
+
+    /// With `ahcut`, local time is UTC: a frame must not depend on the machine's time zone. `Temporal.Now` is UTC
+    /// already (Boa's `system-time-zone` feature is off) and reads the document clock.
+    #[cfg(feature = "ahcut")]
+    fn local_timezone_offset_seconds(&self, _: i64) -> i32 {
+        0
     }
 }
 
